@@ -1,0 +1,24 @@
+{
+  "name": "myai",
+  "private": true,
+  "packageManager": "pnpm@12.23.0",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "~5.9.3",
+    "vitest": "~3.2.6"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build",
+    "daemon": "pnpm -r --filter @myai/daemon... build && node --experimental-sqlite --conditions=myai-runtime apps/daemon/dist/index.js",
+    "dev": "node scripts/dev.mjs",
+    "start": "pnpm build && node --experimental-sqlite --conditions=myai-runtime apps/daemon/dist/index.js",
+    "desktop:dev": "pnpm -r build && pnpm --filter @myai/desktop dev",
+    "desktop:build": "pnpm -r build && pnpm --filter @myai/desktop package:win",
+    "check:publish-refs": "node scripts/check-publish-refs.mjs"
+  }
+}

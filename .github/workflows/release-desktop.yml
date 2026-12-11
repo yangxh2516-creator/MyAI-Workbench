@@ -1,0 +1,46 @@
+name: Build Desktop Packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm --filter @myai/shared --filter @myai/web --filter @myai/desktop test
+      - run: pnpm build
+      - run: pnpm --filter @myai/desktop run package:mac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyAI-macOS-arm64
+          path: release/MyAI-darwin-*.zip
+
+  build-win:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm --filter @myai/desktop run package:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyAI-Windows-x64
+          path: release/MyAI-win32-*.zip

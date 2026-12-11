@@ -1,0 +1,19 @@
+{
+  "name": "@myai/desktop",
+  "productName": "MyAI",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "electron .",
+    "package:win": "node scripts/package-win.mjs",
+    "package:mac": "node scripts/package-mac.mjs"
+  },
+  "devDependencies": {
+    "electron": "45.5.0"
+  }
+}

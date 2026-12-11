@@ -1,0 +1,43 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8300
+  },
+  "dataDir": "data",
+  "agents": {
+    "claude": {
+      "label": "Claude",
+      "driver": "claude",
+      "transport": {
+        "kind": "ssh",
+        "target": "your-ssh-host",
+        "remoteScript": "/opt/myai/myai-remote.sh",
+        "remoteScratchDir": "/var/tmp/myai/works"
+      },
+      "command": "/usr/local/bin/claude",
+      "pathMap": [
+        {
+          "win": "C:\\Projects",
+          "remote": "/mnt/projects"
+        }
+      ]
+    },
+    "codex": {
+      "label": "Codex",
+      "driver": "codex",
+      "transport": {
+        "kind": "local"
+      },
+      "command": "C:\\Tools\\Codex\\codex.exe",
+      "defaultEffort": "medium"
+    },
+    "gemini": {
+      "label": "Gemini",
+      "driver": "gemini",
+      "transport": {
+        "kind": "local"
+      },
+      "command": "C:\\Tools\\Antigravity\\agy.exe"
+    }
+  }
+}

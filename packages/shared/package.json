@@ -1,0 +1,31 @@
+{
+  "name": "@myai/shared",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./contracts": {
+      "myai-runtime": "./dist/contracts.js",
+      "default": "./src/contracts.ts"
+    },
+    "./capabilities": {
+      "myai-runtime": "./dist/capabilities.js",
+      "default": "./src/capabilities.ts"
+    },
+    "./i18n/zh-CN": {
+      "myai-runtime": "./dist/i18n/zh-CN.js",
+      "default": "./src/i18n/zh-CN.ts"
+    },
+    "./i18n/en": {
+      "myai-runtime": "./dist/i18n/en.js",
+      "default": "./src/i18n/en.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "zod": "^4.1.0"
+  }
+}

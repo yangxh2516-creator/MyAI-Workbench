@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+data/
+/config.json
+*.tsbuildinfo
+secrets.json
+*.secret.json
+/release/
+*.zip
