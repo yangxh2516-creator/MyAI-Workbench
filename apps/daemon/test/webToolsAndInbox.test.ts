@@ -426,8 +426,8 @@ describe("API web tools, skill placement, and global inbox", () => {
   });
 
   it("allows API workspace tools to list, grep, read, and edit attached extra roots while rejecting invalid extra indexes", async () => {
-    const mainDir = realpathSync(mkdtempSync(join(tmpdir(), "myai-api-main-")));
-    const extraDir = realpathSync(mkdtempSync(join(tmpdir(), "myai-api-extra-")));
+    const mainDir = realpathSync.native(mkdtempSync(join(tmpdir(), "myai-api-main-")));
+    const extraDir = realpathSync.native(mkdtempSync(join(tmpdir(), "myai-api-extra-")));
     try {
       writeFileSync(join(mainDir, "main.txt"), "primary hello\n");
       writeFileSync(join(extraDir, "notes.txt"), "extra secret-token\n");
@@ -455,9 +455,9 @@ describe("API web tools, skill placement, and global inbox", () => {
   });
 
   it("passes extra_roots through Runner to API engines in read/write modes while isolating blind and disabled-files turns", async () => {
-    const base = realpathSync(mkdtempSync(join(tmpdir(), "myai-api-runner-extra-")));
-    const mainDir = realpathSync(mkdtempSync(join(base, "main-")));
-    const extraDir = realpathSync(mkdtempSync(join(base, "extra-")));
+    const base = realpathSync.native(mkdtempSync(join(tmpdir(), "myai-api-runner-extra-")));
+    const mainDir = realpathSync.native(mkdtempSync(join(base, "main-")));
+    const extraDir = realpathSync.native(mkdtempSync(join(base, "extra-")));
     const offlineDir = join(base, "offline-missing-dir");
     const db = new Store(join(base, "db.sqlite"), ["api_ok", "api_nofiles"]);
     try {
