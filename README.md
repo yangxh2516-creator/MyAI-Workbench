@@ -9,9 +9,40 @@
 [![Node: >=22.13](https://img.shields.io/badge/node-%3E%3D22.13-10b981.svg)](#运行前提--prerequisites)
 [![License: MIT](https://img.shields.io/badge/License-MIT-4f8cff.svg)](LICENSE)
 
-[简体中文](#核心特性) · [架构全解析 (ARCHITECTURE.md)](ARCHITECTURE.md) · [English](#english)
+[简体中文](#核心特性) · [界面一览](#界面一览--screenshots) · [架构全解析 (ARCHITECTURE.md)](ARCHITECTURE.md) · [English](#english)
+
+<br />
+
+<img src="docs/images/overview.png" alt="MyAI Workbench Overview" width="100%" />
 
 </div>
+
+---
+
+## 界面一览 / Screenshots
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/cross-review.png" alt="Cross-Examination & Peer Review" width="100%" />
+      <p align="center"><sub><b>公开对质与交叉质证</b> · Peer Cross-Examination</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/blackboard.png" alt="Shared Rule Blackboard" width="100%" />
+      <p align="center"><sub><b>规则小黑板与人类拍板</b> · Shared Rule Blackboard</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/safe-execution.png" alt="Read-Only First & Git Snapshots" width="100%" />
+      <p align="center"><sub><b>默认只读、沙盒标识与 Git 快照</b> · Read-Only First &amp; Git Snapshots</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/local-privacy.png" alt="Local-First Privacy" width="100%" />
+      <p align="center"><sub><b>100% 本地存储与端点受信隔离</b> · 100% Local-First Privacy</sub></p>
+    </td>
+  </tr>
+</table>
 
 ---
 
