@@ -1,12 +1,14 @@
 import { reviewBaseHead } from "@myai/shared/contracts";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {ReviewProofs} from "./Proofs.tsx";
 import type { Evidence, Review } from "@myai/shared/contracts";
 import type { Dictionary } from "@myai/shared/i18n/zh-CN";
 import { api, type AgentInfo } from "../lib/api.ts";
 import { useT, useLang } from "../lib/i18n.tsx";
 import { AgentAvatar } from "./AgentAvatar.tsx";
 
-export function verdictLabel(r:Review,t:Dictionary) {
+export function verdictLabel(r:Pick<Review,"verdict">,t:Dictionary) {
   return {pending:t.revPending,approved:t.revApproved,changes_requested:t.revChanges,waiting_env:t.revWaiting,
     needs_reconfirm:t.revReconfirm,retracted:t.revRetracted,superseded:t.revSuperseded}[r.verdict];
 }
@@ -36,6 +38,45 @@ function useOperation(onSaved:(r:Review)=>void) {
   return {run,busy,error};
 }
 
+// Render outside the scrolling message and delivery cards so neither edge clips the hint.
+export function ReviewButton({onRequest,subtle=false}:{onRequest:()=>void;subtle?:boolean}) {
+  const t=useT();
+  const id=useId();
+  const anchor=useRef<HTMLButtonElement>(null);
+  const hint=useRef<HTMLDivElement>(null);
+  const [open,setOpen]=useState(false);
+  useLayoutEffect(()=>{
+    if(!open) return;
+    const button=anchor.current!, tip=hint.current!;
+    const place=()=>{
+      const rect=button.getBoundingClientRect();
+      const x=rect.left+(rect.width-tip.offsetWidth)/2;
+      const y=rect.top-tip.offsetHeight-7;
+      tip.style.left=Math.max(8,Math.min(x,innerWidth-tip.offsetWidth-8))+"px";
+      tip.style.top=Math.max(8,Math.min(y>=8?y:rect.bottom+7,innerHeight-tip.offsetHeight-8))+"px";
+    };
+    const close=()=>setOpen(false);
+    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape") close();};
+    place();
+    window.addEventListener("resize",place);
+    window.addEventListener("scroll",close,true);
+    window.addEventListener("keydown",escape);
+    return ()=>{
+      window.removeEventListener("resize",place);
+      window.removeEventListener("scroll",close,true);
+      window.removeEventListener("keydown",escape);
+    };
+  },[open,t.reviewHint]);
+  return <>
+    <button ref={anchor} type="button" aria-describedby={open?id:undefined}
+      className={"review-button"+(subtle?" opacity-0 group-hover:opacity-100 focus:opacity-100":"")}
+      onMouseEnter={()=>setOpen(true)} onMouseLeave={()=>setOpen(false)}
+      onFocus={()=>setOpen(true)} onBlur={()=>setOpen(false)}
+      onClick={e=>{e.stopPropagation();setOpen(false);onRequest();}}>{t.askReview}</button>
+    {open && createPortal(<div ref={hint} id={id} role="tooltip" className="review-hint">{t.reviewHint}</div>,document.body)}
+  </>;
+}
+
 export function RequestReview({agents,author,work,message,onClose,onSaved}:{agents:readonly AgentInfo[];author:string;work:string;message:number;
   onClose:()=>void;onSaved:(r:Review)=>void}) {
   const t=useT();
@@ -48,17 +89,19 @@ export function RequestReview({agents,author,work,message,onClose,onSaved}:{agen
   return <ReviewDialog title={t.askReview} onClose={onClose}>
     <form className="review-form" onSubmit={e=>{e.preventDefault();if(selected) void op.run(()=>api.createReview({work_id:work,source_msg_id:message,reviewer_agent_id:id,focus_notes:focus}));}}>
       <p className="font-mono text-xs">{t.reviewSource} · {author} · {t.auditNumberLabel} #{message}</p>
+      <p>{t.reviewIntro}</p>
       <label>{t.reviewerLabel}<select value={id} onChange={e=>choose(e.target.value)}>
         {candidates.map(a=><option key={a.agent_id} value={a.agent_id}>{a.label}</option>)}</select></label>
       {!selected && <p>{t.noReviewer}</p>}{same && <p className="text-[var(--status-warn)]">{t.sameDriverReview}</p>}
-      <label>{t.reviewFocus}<textarea rows={3} maxLength={4000} value={focus} onChange={e=>setFocus(e.target.value)}/></label>
+      <label>{t.reviewFocus}<textarea placeholder={t.reviewExample} rows={3} maxLength={4000} value={focus} onChange={e=>setFocus(e.target.value)}/></label>
+      <p>{t.reviewWhere}</p>
       {op.error && <p role="alert">{op.error}</p>}
       <button className="review-button" type="submit" disabled={!selected || op.busy}>{op.busy?t.reviewBusy:t.askReview}</button>
     </form>
   </ReviewDialog>;
 }
 
-export function ReviewCard({review:r,head,agents,bound,onSaved,expanded=false}:{review:Review;head:string|null;agents:readonly AgentInfo[];
+export function ReviewCard({review:r,head,agents,bound,onSaved,expanded=false,openDiff}:{openDiff?:(id:string)=>void;review:Review;head:string|null;agents:readonly AgentInfo[];
   bound:boolean|string;onSaved:(r:Review)=>void;expanded?:boolean}) {
   const t=useT(),lang=useLang();
   const [open,setOpen]=useState(expanded);
@@ -85,12 +128,20 @@ export function ReviewCard({review:r,head,agents,bound,onSaved,expanded=false}:{
       {r.same_vendor_warning && <span>{t.sameDriverReview}</span>}
       <button type="button" aria-expanded={open} className="ml-auto underline" onClick={()=>setOpen(!open)}>{t.reviewDetails}</button>
     </div>
+    {open && r.verdict==="pending" && !waiting && <p>{t.reviewPendingHelp}</p>}
+    {open && waiting && <p>{t.reviewWaitHelp}</p>}
     {waiting && <p className="text-[var(--status-err)]">{r.env_check_detail}</p>}
     {r.verdict_summary && <p className="whitespace-pre-wrap">{r.verdict_summary}</p>}
     {r.retract_reason && <p>{t.revRetracted} · {r.retract_reason}</p>}
     {open && <div className="mt-2 grid gap-2 border-t border-[var(--border-hairline)] pt-2">
       {r.target_ref && <code>{t.reviewTarget} · {r.target_ref}</code>}
+      {openDiff && r.source_run_id && r.target_ref && <button type="button" className="review-button w-fit"
+        onClick={()=>openDiff(r.source_run_id!)}>{lang==="en"?"Open delivery snapshot":"查看交付版本差异"}</button>}
       {r.focus_notes && <p>{t.reviewFocus} · {r.focus_notes}</p>}
+      {r.verdict==="needs_reconfirm" && <p>结论待核对。请检查引用的实测回执，必要时执行检查后重新复核。</p>}
+      <ReviewProofs evidence={evidence} regroup={closed?undefined:async(evidence_id,index,group)=>{
+        await op.run(()=>api.amendReview({work_id:r.work_id,review_id:r.id,action:"regroup",evidence_id,index,group}));
+      }}/>
       {!evidence.length && <p>{t.reviewEmptyEvidence}</p>}
       {evidence.map(e=><div key={e.id} className="review-evidence">
         <strong>{{system_exec:t.sysEvidence,ai_tool:t.aiEvidence,reported:t.reportedEvidence}[e.provenance]}</strong>

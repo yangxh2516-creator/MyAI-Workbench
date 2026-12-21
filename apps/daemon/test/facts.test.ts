@@ -227,6 +227,11 @@ it("U35 P2-1: inserts explicit non-sensitive absence notice when mixed-trust rou
   const betaInput = wire(b);
   expect(betaInput).toContain("beta 的普通结论");
   expect(betaInput).toContain("缺席提示");
+  const debate = db.listRuns("w").find(r=>r.trigger_msg_id===debateMsg.id)!;
+  const ids = db.runInputs("w",debate.id)!.room_ids;
+  const published = db.listMessages("w","main");
+  expect(ids).toContain(published.find(m=>m.content_md.includes("beta 的普通结论"))!.id);
+  expect(ids).not.toContain(published.find(m=>m.content_md.includes("PRIVATE_CANARY"))!.id);
   expect(betaInput).toContain("alpha");
   expect(betaInput).not.toContain("PRIVATE_CANARY");
   expect(betaInput).not.toContain("alpha 的保密结论");

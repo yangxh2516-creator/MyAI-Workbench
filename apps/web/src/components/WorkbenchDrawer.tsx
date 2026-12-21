@@ -2,29 +2,26 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   CheckCircle2,
-  ClipboardList,
-  CornerUpLeft,
   FileCode2,
   FileDiff,
-  FolderOpen,
-  GitBranch,
-  GitMerge,
   PanelRightClose,
   Search,
-  ShieldCheck,
-  Users,
 } from "lucide-react";
 import type { ApiResponse, BlackboardItem, DefaultBoardRule, Message, Review, Run, Work } from "@myai/shared/contracts";
 import { api, type AgentHealth, type AgentId, type AgentInfo, type RoomId, type RunSnapshot } from "../lib/api.ts";
-import { agentColors, agentDisplayName } from "../lib/agentTheme.ts";
-import { useT } from "../lib/i18n.tsx";
+import { ActivityView } from "./ActivityView.tsx";
+import type { ActivityNode as TreeNode } from "../lib/activityGraph.ts";
+import { useLang, useT } from "../lib/i18n.tsx";
+import {ProjectNotes} from "./ProjectNotes.tsx";
 import { Blackboard } from "./Blackboard.tsx";
-import { statusLabel } from "../lib/runLabels.ts";
 
-export type DrawerTab = "board" | "tree" | "files";
+export type DrawerTab = "timeline" | "board" | "tree" | "files";
 
 interface WorkbenchDrawerProps {
+  planEpoch?: number;
+  roomMessages?: readonly Message[];
   width?: number;
+  onTreeColumns?:(count:number)=>void;
   activeTab: DrawerTab;
   onChangeTab: (tab: DrawerTab) => void;
   work: Work;
@@ -33,6 +30,10 @@ interface WorkbenchDrawerProps {
   allAgents: readonly AgentInfo[];
   healthMap: ReadonlyMap<AgentId, AgentHealth>;
   runs: readonly Run[];
+  runsTotal?: number;
+  runsHasMore?: boolean;
+  loadingMoreRuns?: boolean;
+  onLoadMoreRuns?: () => void;
   snapshots: readonly RunSnapshot[];
   reviews: readonly Review[];
   blindGroups?: readonly ApiResponse<"listBlindGroups">[number][];
@@ -44,6 +45,7 @@ interface WorkbenchDrawerProps {
   onDelete: (itemId: string) => Promise<void>;
   onReview: (itemId: string, decision: "confirm" | "reject") => Promise<void>;
   onReconsider?: (itemId: string) => Promise<void>;
+  planActions?:import("./TaskPlanPanel.tsx").PlanActions;
   onJumpEvidence?: (room: RoomId, msgId: number) => void;
   onJumpWorkMessage?: (workId: string, room: RoomId, msgId: number) => void;
   onSelectWork?: (workId: string) => void;
@@ -59,16 +61,12 @@ interface WorkbenchDrawerProps {
 
 type BlindGroupItem = ApiResponse<"listBlindGroups">[number];
 
-type TreeNode =
-  | { id: string; kind: "run"; ts: number; lane: "main" | "solo"; run: Run }
-  | { id: string; kind: "blind_group"; ts: number; lane: "main"; groupId: string; runs: Run[]; summary?: BlindGroupItem }
-  | { id: string; kind: "merge"; ts: number; lane: "main"; message: Message }
-  | { id: string; kind: "child_fork"; ts: number; lane: "solo"; childWork: Work }
-  | { id: string; kind: "snapshot"; ts: number; lane: "main" | "solo"; snapshot: RunSnapshot }
-  | { id: string; kind: "review"; ts: number; lane: "main" | "solo"; review: Review };
-
+const INITIAL_TREE_NODES = 60;
+const MORE_TREE_NODES = 100;
 export function WorkbenchDrawer({
   width = 304,
+  onTreeColumns,
+  roomMessages,
   activeTab,
   onChangeTab,
   work,
@@ -77,6 +75,11 @@ export function WorkbenchDrawer({
   allAgents,
   healthMap,
   runs,
+  runsTotal,
+  runsHasMore = false,
+  loadingMoreRuns = false,
+  planEpoch,
+  onLoadMoreRuns,
   snapshots,
   reviews,
   blindGroups,
@@ -88,7 +91,7 @@ export function WorkbenchDrawer({
   onDelete,
   onReview,
   onReconsider,
-  onJumpEvidence,
+  onJumpEvidence, planActions,
   onJumpWorkMessage,
   onSelectWork,
   onDraft,
@@ -101,6 +104,9 @@ export function WorkbenchDrawer({
   onClose,
 }: WorkbenchDrawerProps) {
   const t = useT();
+  const en = useLang() === "en";
+  const [treeLimit, setTreeLimit] = useState(INITIAL_TREE_NODES);
+  useEffect(() => setTreeLimit(INITIAL_TREE_NODES), [work.id]);
   const [files, setFiles] = useState<string[] | null>(null);
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
@@ -165,12 +171,13 @@ export function WorkbenchDrawer({
     }
   };
 
-  const treeNodes = useMemo<TreeNode[]>(() => {
+  const loadedNodes = useMemo<TreeNode[]>(() => {
     const nodes: TreeNode[] = [];
     const blindByGroup = new Map<string, Run[]>();
     const summaryByGroup = new Map<string, BlindGroupItem>();
     for (const g of blindGroups ?? []) summaryByGroup.set(g.id, g);
     for (const run of runs) {
+      if (run.work_id!==work.id) continue;
       if (run.blind_group_id) {
         const list = blindByGroup.get(run.blind_group_id) ?? [];
         list.push(run);
@@ -180,7 +187,6 @@ export function WorkbenchDrawer({
           id: `run:${run.id}`,
           kind: "run",
           ts: run.started_at,
-          lane: run.room === "main" ? "main" : "solo",
           run,
         });
       }
@@ -192,18 +198,17 @@ export function WorkbenchDrawer({
         id: `blind:${groupId}`,
         kind: "blind_group",
         ts: latestTs,
-        lane: "main",
         groupId,
         runs: sortedRuns,
         summary: summaryByGroup.get(groupId),
       });
     }
     for (const msg of mergeMessages ?? []) {
+      if (msg.work_id!==work.id) continue;
       nodes.push({
         id: `merge:${msg.id}`,
         kind: "merge",
         ts: msg.created_at,
-        lane: "main",
         message: msg,
       });
     }
@@ -213,60 +218,30 @@ export function WorkbenchDrawer({
           id: `child-fork:${childWork.id}`,
           kind: "child_fork",
           ts: childWork.created_at,
-          lane: "solo",
           childWork,
         });
       }
     }
     for (const snap of snapshots) {
+      if (snap.work_id!==work.id) continue;
       nodes.push({
         id: `snap:${snap.run_id}`,
         kind: "snapshot",
         ts: snap.created_at,
-        lane: "main",
         snapshot: snap,
       });
     }
     for (const rev of reviews) {
+      if (rev.work_id!==work.id) continue;
       nodes.push({
         id: `rev:${rev.id}`,
         kind: "review",
         ts: rev.updated_at || rev.created_at,
-        lane: "main",
         review: rev,
       });
     }
-    return nodes.sort((a, b) => b.ts - a.ts).slice(0, 60);
+    return nodes.sort((a, b) => b.ts - a.ts);
   }, [runs, blindGroups, mergeMessages, works, work.id, snapshots, reviews]);
-
-  // Build multi-lane Git-Graph column assignment (Lane 0 = main, Lanes 1..N = solo agent/fork branch rails)
-  const laneLayout = useMemo(() => {
-    const agentLanes = new Map<string, number>();
-    let nextLane = 1;
-    const register = (key: string) => {
-      if (!agentLanes.has(key)) {
-        agentLanes.set(key, Math.min(nextLane, 3));
-        nextLane += 1;
-      }
-      return agentLanes.get(key)!;
-    };
-    for (const n of treeNodes) {
-      if (n.kind === "run" && n.lane === "solo") register(n.run.agent_id);
-      if (n.kind === "merge" && n.message.sender_kind === "agent") register(n.message.sender_id);
-      if (n.kind === "blind_group") {
-        for (const r of n.runs) register(r.agent_id);
-      }
-      if (n.kind === "child_fork") register("fork");
-    }
-    const maxLane = Math.max(1, ...agentLanes.values());
-    const laneX = (lane: number) => 10 + lane * 13;
-    const railWidth = laneX(maxLane) + 10;
-    return { agentLanes, maxLane, laneX, railWidth };
-  }, [treeNodes]);
-
-  const forkSourceWork = work.fork_source_work_id
-    ? works?.find((w) => w.id === work.fork_source_work_id)
-    : undefined;
 
   const filteredFiles = useMemo(() => {
     if (!files) return [];
@@ -279,53 +254,33 @@ export function WorkbenchDrawer({
   return (
     <aside
       style={{ width }}
-      className="furrow-grid-paper flex h-full shrink-0 flex-col border-l border-[var(--border-hairline)]"
+      className="activity-drawer flex h-full shrink-0 flex-col border-l border-[var(--border-hairline)]"
     >
-      {/* Unified Apple Segmented Drawer Header */}
-      <div className="flex items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-2.5 py-2">
-        <div className="inline-flex min-w-0 flex-1 rounded-lg bg-[var(--bg-subtle)] p-0.5">
-          {(
-            [
-              { key: "board", label: t.drawerTabBoard, Icon: ClipboardList, badge: pendingProposals || undefined },
-              { key: "tree", label: t.drawerTabTree, Icon: GitBranch, badge: runs.length || undefined },
-              { key: "files", label: t.drawerTabFiles, Icon: FolderOpen, badge: undefined },
-            ] as const
-          ).map(({ key, label, Icon, badge }) => (
-            <button
-              key={key}
-              type="button"
-              data-drawer-tab={key}
-              onClick={() => onChangeTab(key)}
-              className={`inline-flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] font-medium transition ${
-                activeTab === key
-                  ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">{label}</span>
-              {badge !== undefined && badge > 0 && (
-                <span className="rounded-full bg-[var(--accent-soft)] px-1 font-mono text-[10px] text-[var(--accent-primary)]">
-                  {badge}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          title={t.collapseBoardBtn}
-          aria-label={t.collapseBoardBtn}
-          className="shrink-0 cursor-pointer rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          <PanelRightClose className="h-4 w-4" />
+      <nav className="activity-tabs">
+        {([
+          ["timeline", t.drawerTabTimeline, Math.max(runsTotal ?? 0, runs.length)],
+          ["tree", t.drawerTabTree, undefined],
+          ["board", t.drawerTabBoard, pendingProposals],
+          ["files", t.drawerTabFiles, undefined],
+        ] as const).map(([tab,label,count]) => (
+          <button key={tab} type="button" data-drawer-tab={tab} aria-pressed={activeTab===tab}
+            title={tab==="timeline" ? (en ? "Who did what and when" : "按时间看谁做了什么、谁接手、谁复核")
+              : tab==="tree" ? (en ? "Planned steps, dependencies and approvals" : "看计划里哪些步骤能并行，哪些还在等验收") : label}
+            onClick={()=>onChangeTab(tab)}>
+            {label}
+            {!!count && <small title={tab==="timeline" ? t.totalRunsLabel : label}>{count}</small>}
+          </button>
+        ))}
+        <button type="button" onClick={onClose} aria-label={t.collapseWorkbench} title={t.collapseWorkbench}>
+          <PanelRightClose size={16}/>
         </button>
-      </div>
+      </nav>
 
       {/* Tab 1: Blackboard */}
       {activeTab === "board" && (
         <div className="flex min-h-0 flex-1 flex-col">
+          {planActions && <ProjectNotes key={work.id+":"+planActions.room} work={work} room={planActions.room}
+            messages={roomMessages??[]} agents={allAgents} jump={onJumpEvidence} append={text=>planActions.retry(planActions.room,text)}/>}
           <Blackboard
             embedded
             work={work}
@@ -347,399 +302,14 @@ export function WorkbenchDrawer({
         </div>
       )}
 
-      {/* Tab 2: Multi-Lane Git Branch Graph Task Tree */}
-      {activeTab === "tree" && (
-        <div className="flex-1 overflow-y-auto p-3">
-          {treeNodes.length === 0 && !work.fork_source_work_id ? (
-            <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-card)] p-4 text-center text-[12px] text-[var(--text-muted)]">
-              {t.taskTreeEmpty}
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              {treeNodes.map((node, idx) => {
-                const isFirst = idx === 0;
-                const isLast = idx === treeNodes.length - 1 && !work.fork_source_work_id;
-                const mainX = laneLayout.laneX(0);
-                const w = laneLayout.railWidth;
-                const yMid = 22;
-
-                const renderRailCell = (
-                  accentColor: string,
-                  branchLane?: number,
-                  curveKind?: "branch-out" | "merge-in" | "blind-fan" | "fork-off",
-                  pulsing?: boolean,
-                ) => {
-                  const targetX = branchLane !== undefined ? laneLayout.laneX(branchLane) : mainX;
-                  return (
-                    <svg
-                      aria-hidden="true"
-                      viewBox={`0 0 ${w} 48`}
-                      className="h-auto w-full shrink-0 self-stretch"
-                      style={{ width: w, minHeight: 44 }}
-                      preserveAspectRatio="none"
-                    >
-                      {/* Continuous Main trunk line */}
-                      <line
-                        x1={mainX}
-                        y1={isFirst ? yMid : 0}
-                        x2={mainX}
-                        y2={isLast ? yMid : 48}
-                        stroke="var(--border-strong)"
-                        strokeWidth="1.75"
-                      />
-                      {curveKind === "branch-out" && branchLane !== undefined && (
-                        <>
-                          <path
-                            d={`M ${mainX} 48 C ${mainX} ${yMid + 8} ${targetX} ${yMid + 8} ${targetX} ${yMid}`}
-                            fill="none"
-                            stroke={accentColor}
-                            strokeWidth="1.75"
-                            strokeOpacity="0.85"
-                          />
-                          <line
-                            x1={targetX}
-                            y1={0}
-                            x2={targetX}
-                            y2={yMid}
-                            stroke={accentColor}
-                            strokeWidth="1.5"
-                            strokeDasharray="2.5 2.5"
-                            strokeOpacity="0.45"
-                          />
-                          <circle cx={targetX} cy={yMid} r="4" fill={accentColor} stroke="var(--bg-panel)" strokeWidth="1.5" />
-                        </>
-                      )}
-                      {curveKind === "merge-in" && branchLane !== undefined && (
-                        <>
-                          <path
-                            d={`M ${targetX} 48 C ${targetX} ${yMid + 6} ${mainX} ${yMid + 6} ${mainX} ${yMid}`}
-                            fill="none"
-                            stroke={accentColor}
-                            strokeWidth="1.75"
-                          />
-                          <circle cx={mainX} cy={yMid} r="4" fill={accentColor} stroke="var(--bg-panel)" strokeWidth="1.5" />
-                        </>
-                      )}
-                      {curveKind === "blind-fan" && (
-                        <>
-                          <path
-                            d={`M ${mainX} 46 C ${mainX} 34 ${laneLayout.laneX(1)} 34 ${laneLayout.laneX(1)} ${yMid} C ${laneLayout.laneX(1)} 10 ${mainX} 10 ${mainX} 2`}
-                            fill="none"
-                            stroke={accentColor}
-                            strokeWidth="1.6"
-                            strokeOpacity="0.8"
-                          />
-                          <circle cx={mainX} cy={yMid} r="4.2" fill={accentColor} stroke="var(--bg-panel)" strokeWidth="1.5" />
-                          <circle cx={laneLayout.laneX(1)} cy={yMid} r="3" fill={accentColor} />
-                        </>
-                      )}
-                      {curveKind === "fork-off" && branchLane !== undefined && (
-                        <>
-                          <path
-                            d={`M ${mainX} 44 C ${mainX} ${yMid + 6} ${targetX} ${yMid + 6} ${targetX} ${yMid}`}
-                            fill="none"
-                            stroke="var(--accent-primary)"
-                            strokeWidth="1.6"
-                            strokeDasharray="3 2"
-                          />
-                          <circle cx={targetX} cy={yMid} r="4" fill="var(--bg-panel)" stroke="var(--accent-primary)" strokeWidth="2" />
-                        </>
-                      )}
-                      {!curveKind && (
-                        <circle
-                          cx={mainX}
-                          cy={yMid}
-                          r={pulsing ? "4.5" : "4"}
-                          fill={accentColor}
-                          stroke="var(--bg-panel)"
-                          strokeWidth="1.5"
-                        />
-                      )}
-                    </svg>
-                  );
-                };
-
-                if (node.kind === "child_fork") {
-                  const forkLane = laneLayout.agentLanes.get("fork") ?? 1;
-                  return (
-                    <div key={node.id} className="flex items-stretch gap-1">
-                      {renderRailCell("var(--accent-primary)", forkLane, "fork-off")}
-                      <button
-                        type="button"
-                        data-tree-node={node.id}
-                        onClick={() => onSelectWork?.(node.childWork.id)}
-                        className="min-w-0 flex-1 cursor-pointer rounded-xl border border-dashed border-[var(--accent-primary)]/50 bg-[var(--accent-soft)]/35 px-2.5 py-2 text-left transition hover:border-[var(--accent-primary)]"
-                      >
-                        <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--accent-primary)]">
-                          <GitBranch className="h-3.5 w-3.5 shrink-0" />
-                          <span className="truncate">
-                            {t.taskTreeChildForkPrefix}
-                            {node.childWork.title}
-                          </span>
-                        </div>
-                        {node.childWork.fork_source_msg_id != null && (
-                          <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                            #{node.childWork.fork_source_msg_id}
-                          </div>
-                        )}
-                      </button>
-                    </div>
-                  );
-                }
-
-                if (node.kind === "blind_group") {
-                  const liveCount = node.runs.filter(
-                    (r) => r.status === "queued" || r.status === "starting" || r.status === "running",
-                  ).length;
-                  const doneCount = node.runs.length - liveCount;
-                  const isPublished = node.summary?.published === true;
-                  const statusText =
-                    liveCount > 0
-                      ? `${t.taskTreeBlindRunning} ${doneCount}/${node.runs.length}`
-                      : isPublished
-                        ? t.taskTreeBlindPublished
-                        : t.taskTreeBlindReady;
-                  return (
-                    <div key={node.id} className="flex items-stretch gap-1">
-                      {renderRailCell("var(--accent-primary)", 1, "blind-fan", liveCount > 0)}
-                      <div
-                        data-tree-node={node.id}
-                        className="min-w-0 flex-1 rounded-xl border border-[var(--accent-primary)]/35 bg-[var(--bg-card)] p-2.5"
-                      >
-                        <div className="flex items-center justify-between gap-1.5 text-[11.5px]">
-                          <span className="inline-flex items-center gap-1 font-semibold text-[var(--text-primary)]">
-                            <Users className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                            <span>{t.taskTreeBlindGroup}</span>
-                          </span>
-                          <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
-                            {statusText}
-                          </span>
-                        </div>
-                        <div className="mt-2 space-y-1 border-l border-dashed border-[var(--border-strong)] pl-2">
-                          {node.runs.map((r) => {
-                            const colors = agentColors(r.agent_id);
-                            const name = agentDisplayName(r.agent_id, allAgents);
-                            const durSec =
-                              r.ended_at && r.started_at
-                                ? `${((r.ended_at - r.started_at) / 1000).toFixed(1)}s`
-                                : null;
-                            return (
-                              <button
-                                key={r.id}
-                                type="button"
-                                data-tree-node={`run:${r.id}`}
-                                onClick={() => onSelectRoom(r.room)}
-                                className="flex w-full cursor-pointer items-center justify-between gap-1.5 rounded-lg bg-[var(--bg-sidebar)] px-2 py-1 text-left text-[11px] transition hover:bg-[var(--bg-subtle)]"
-                              >
-                                <span className="flex min-w-0 items-center gap-1.5">
-                                  <span
-                                    className={`h-2 w-2 shrink-0 rounded-full ${r.status === "running" ? "dot-pulse" : ""}`}
-                                    style={{ backgroundColor: colors.dot }}
-                                  />
-                                  <span className="truncate font-medium text-[var(--text-primary)]">{name}</span>
-                                  {r.blind_phase === "supplement" && (
-                                    <span className="shrink-0 rounded bg-[var(--status-warn-bg)] px-1 text-[9.5px] text-[var(--status-warn)]">
-                                      {t.taskTreeBlindSupplement}
-                                    </span>
-                                  )}
-                                </span>
-                                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                                  {statusLabel(r.status, t)}
-                                  {durSec ? ` · ${durSec}` : ""}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                }
-
-                if (node.kind === "merge") {
-                  const sender = agentDisplayName(node.message.sender_id, allAgents);
-                  const mergeLane = laneLayout.agentLanes.get(node.message.sender_id) ?? 1;
-                  const mergeColor =
-                    node.message.sender_kind === "agent"
-                      ? agentColors(node.message.sender_id).dot
-                      : "var(--accent-primary)";
-                  const previewLine = node.message.content_md
-                    .replace(/^>[^\n]*\n?/, "")
-                    .replace(/\s+/g, " ")
-                    .trim()
-                    .slice(0, 64);
-                  return (
-                    <div key={node.id} className="flex items-stretch gap-1">
-                      {renderRailCell(mergeColor, mergeLane, "merge-in")}
-                      <button
-                        type="button"
-                        data-tree-node={node.id}
-                        onClick={() => {
-                          if (onJumpEvidence) onJumpEvidence("main", node.message.id);
-                          else onSelectRoom("main");
-                        }}
-                        className="min-w-0 flex-1 cursor-pointer rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-2.5 py-2 text-left transition hover:border-[var(--accent-primary)]"
-                      >
-                        <div className="flex items-center justify-between gap-1.5 text-[11.5px]">
-                          <span className="inline-flex items-center gap-1 font-semibold text-[var(--text-primary)]">
-                            <GitMerge className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                            <span>{t.taskTreeMergeNode}</span>
-                          </span>
-                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                            {sender} · #{node.message.id}
-                          </span>
-                        </div>
-                        {previewLine && (
-                          <div className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
-                            {previewLine}
-                          </div>
-                        )}
-                      </button>
-                    </div>
-                  );
-                }
-
-                if (node.kind === "run") {
-                  const colors = agentColors(node.run.agent_id);
-                  const name = agentDisplayName(node.run.agent_id, allAgents);
-                  const durSec =
-                    node.run.ended_at && node.run.started_at
-                      ? `${((node.run.ended_at - node.run.started_at) / 1000).toFixed(1)}s`
-                      : null;
-                  const isSolo = node.lane === "solo";
-                  const soloLane = isSolo ? (laneLayout.agentLanes.get(node.run.agent_id) ?? 1) : undefined;
-                  return (
-                    <div key={node.id} className="flex items-stretch gap-1">
-                      {renderRailCell(colors.dot, soloLane, isSolo ? "branch-out" : undefined, node.run.status === "running")}
-                      <button
-                        type="button"
-                        data-tree-node={node.id}
-                        onClick={() => onSelectRoom(node.run.room)}
-                        className="min-w-0 flex-1 cursor-pointer rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-2 text-left transition hover:border-[var(--border-strong)]"
-                      >
-                        <div className="flex items-center justify-between gap-1.5 text-[11.5px]">
-                          <span className="truncate font-semibold text-[var(--text-primary)]">{name}</span>
-                          <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                            {isSolo ? t.taskTreeSoloLane : t.taskTreeMainLane}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-                          <span>{statusLabel(node.run.status, t)}</span>
-                          {durSec && <span>· {durSec}</span>}
-                          {(node.run.actual_model_id || node.run.model_slug) && (
-                            <span className="truncate">· {node.run.actual_model_id || node.run.model_slug}</span>
-                          )}
-                        </div>
-                      </button>
-                    </div>
-                  );
-                }
-
-                if (node.kind === "snapshot") {
-                  return (
-                    <div key={node.id} className="flex items-stretch gap-1">
-                      {renderRailCell("var(--accent-primary)")}
-                      <button
-                        type="button"
-                        data-tree-node={node.id}
-                        onClick={() => onOpenDiff(node.snapshot.run_id)}
-                        className="min-w-0 flex-1 cursor-pointer rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-2 text-left transition hover:border-[var(--accent-primary)]"
-                      >
-                        <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
-                          <FileDiff className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                          <span>{t.taskTreeSnapshotNode}</span>
-                        </div>
-                        <div className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
-                          {node.snapshot.diff_summary || node.snapshot.run_id.slice(0, 8)}
-                        </div>
-                      </button>
-                    </div>
-                  );
-                }
-
-                return (
-                  <div key={node.id} className="flex items-stretch gap-1">
-                    {renderRailCell("var(--status-ok)")}
-                    <button
-                      type="button"
-                      data-tree-node={node.id}
-                      onClick={() => onOpenReview(node.review)}
-                      className="min-w-0 flex-1 cursor-pointer rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-2 text-left transition hover:border-[var(--status-ok)]"
-                    >
-                      <div className="flex items-center justify-between gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
-                        <span className="inline-flex items-center gap-1">
-                          <ShieldCheck className="h-3.5 w-3.5 text-[var(--status-ok)]" />
-                          <span>{t.taskTreeReviewNode}</span>
-                        </span>
-                        <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                          {node.review.verdict}
-                        </span>
-                      </div>
-                      {node.review.verdict_summary && (
-                        <div className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
-                          {node.review.verdict_summary}
-                        </div>
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
-              {work.fork_source_work_id && (
-                <div className="flex items-stretch gap-1">
-                  <svg
-                    aria-hidden="true"
-                    viewBox={`0 0 ${laneLayout.railWidth} 40`}
-                    className="h-auto shrink-0 self-stretch"
-                    style={{ width: laneLayout.railWidth, minHeight: 38 }}
-                    preserveAspectRatio="none"
-                  >
-                    <line
-                      x1={laneLayout.laneX(0)}
-                      y1={0}
-                      x2={laneLayout.laneX(0)}
-                      y2={20}
-                      stroke="var(--border-strong)"
-                      strokeWidth="1.75"
-                    />
-                    <circle
-                      cx={laneLayout.laneX(0)}
-                      cy={20}
-                      r="4"
-                      fill="var(--bg-panel)"
-                      stroke="var(--border-strong)"
-                      strokeWidth="2"
-                    />
-                  </svg>
-                  <button
-                    key="fork-origin"
-                    type="button"
-                    data-tree-node="fork-origin"
-                    disabled={!forkSourceWork || !onJumpWorkMessage || work.fork_source_msg_id == null}
-                    onClick={() => {
-                      if (forkSourceWork && onJumpWorkMessage && work.fork_source_msg_id != null) {
-                        onJumpWorkMessage(
-                          forkSourceWork.id,
-                          (work.fork_source_room ?? "main") as RoomId,
-                          work.fork_source_msg_id,
-                        );
-                      }
-                    }}
-                    className="min-w-0 flex-1 cursor-pointer rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-sidebar)] px-2.5 py-2 text-left text-[11.5px] transition hover:border-[var(--accent-primary)] disabled:cursor-default disabled:opacity-70"
-                  >
-                    <div className="flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
-                      <CornerUpLeft className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                      <span className="truncate">
-                        {t.taskTreeForkOriginPrefix}
-                        {forkSourceWork ? forkSourceWork.title : t.taskTreeForkOriginDeleted}
-                        {work.fork_source_msg_id != null ? ` #${work.fork_source_msg_id}` : ""}
-                      </span>
-                    </div>
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+      {(activeTab === "tree" || activeTab === "timeline") && (
+        <ActivityView planActions={planActions} onTreeColumns={onTreeColumns} key={work.id} mode={activeTab} nodes={loadedNodes} work={work} works={works} planEpoch={planEpoch}
+          roomMessages={roomMessages} onTimeline={()=>onChangeTab("timeline")} agents={allAgents} onRoom={onSelectRoom} onMessage={onJumpEvidence} onWorkMessage={onJumpWorkMessage}
+          onWork={onSelectWork} onDiff={onOpenDiff} onReview={onOpenReview}
+          limit={treeLimit} expand={()=>setTreeLimit(prev=>prev+MORE_TREE_NODES)}
+          loading={loadingMoreRuns} fetchMore={runsHasMore ? onLoadMoreRuns : undefined}
+          fetchText={t.taskTreeFetchMore.replace("{loaded}", String(runs.length)).replace("{total}", String(Math.max(runsTotal ?? 0,runs.length)))}
+        />
       )}
 
       {/* Tab 3: Read-Only Workspace File Browser */}

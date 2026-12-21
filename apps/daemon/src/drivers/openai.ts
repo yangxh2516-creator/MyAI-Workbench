@@ -6,7 +6,7 @@ import type { DriverAdapter, DriverEvent, TurnInput } from "./types.ts";
 
 import { readFile, realpath } from "node:fs/promises";
 import type { RunUsage } from "@myai/shared/contracts";
-import { apiExtraTools, extractImageTextOcr, fetchWebpage, isTextOnlyApiModel, readAttachmentImageSchema, searchWeb } from "./web-tools.ts";
+import { apiExtraTools, extractImageTextOcr, fetchWebpage, formatWebToolError, isTextOnlyApiModel, readAttachmentImageSchema, searchWeb } from "./web-tools.ts";
 import { executeWorkspaceTool, workspaceTools } from "./workspace-files.ts";
 
 async function* frames(body:ReadableStream<Uint8Array>,idle:() => void) {
@@ -179,9 +179,24 @@ export class OpenAiDriver implements DriverAdapter {
       const allowWebFetch = !turn.frozenMaterialsOnly;
       const allowAttachmentRead = !turn.frozenMaterialsOnly && historyById.size > 0;
       const total:Record<string,number> = {};
+      // Preserve tool_call_id pairs, recent rounds, write receipts and errors.
+      // Only successful reads can be retrieved again by the model.
+      const reads: { round: number; message: { content: string } }[] = [];
       let previousHadText = false;
       for (let round=0; round<12; round++) {
         controller.signal.throwIfAborted();
+        let remaining = 24_000;
+        for (let i = reads.length - 1; i >= 0; i--) {
+          const read = reads[i]!;
+          if (round - read.round <= 3) continue;
+          const text = read.message.content;
+          if (text.length > remaining && text.length > 1024) {
+            read.message.content = text.slice(0, 480).replace(/[\uD800-\uDBFF]$/, "") +
+              "\n[… 较早的只读工具结果已缩短，核对细节请重新读取相关范围 …]\n" +
+              text.slice(-320).replace(/^[\uDC00-\uDFFF]/, "");
+          }
+          remaining = Math.max(0, remaining - read.message.content.length);
+        }
         const wsTools = root && this.capabilities.canAccessLocalFiles && !turn.frozenMaterialsOnly ? workspaceTools(write) : [];
         const extraTools = apiExtraTools({ allowWebFetch, allowAttachmentRead });
         const combinedTools = [...wsTools, ...extraTools];
@@ -266,6 +281,7 @@ export class OpenAiDriver implements DriverAdapter {
           controller.signal.throwIfAborted();
           yield {kind:"tool_call",text:call.function.name};
           let result:string;
+          let success = true;
           try {
             const parsedArgs = JSON.parse(call.function.arguments || "{}");
             if (call.function.name === "search_web") {
@@ -304,9 +320,20 @@ export class OpenAiDriver implements DriverAdapter {
             }
           } catch (err) {
             controller.signal.throwIfAborted();
-            result = JSON.stringify({error:err instanceof Error && !("code" in err) ? err.message : "Tool operation denied or unavailable"});
+            success = false;
+            const isWebTool = call.function.name === "search_web" || call.function.name === "fetch_webpage";
+            const msg = isWebTool
+              ? formatWebToolError(err)
+              : err instanceof Error && !("code" in err)
+                ? err.message
+                : "Tool operation denied or unavailable";
+            result = JSON.stringify({ error: msg });
           }
-          messages.push({role:"tool",tool_call_id:call.id,content:result});
+          const message = {role:"tool",tool_call_id:call.id,content:result};
+          messages.push(message);
+          if (success && ["list_files", "grep_files", "read_file", "fetch_webpage", "search_web"].includes(call.function.name)) {
+            reads.push({ round, message });
+          }
         }
         if (loadedVisionImages.length > 0) {
           messages.push({

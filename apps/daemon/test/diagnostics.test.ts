@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +12,23 @@ import type { DriverAdapter } from "../src/drivers/types.ts";
 const tempDirs: string[] = [];
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+it("checks the isolated Codex profile and distinguishes sign-out from probe failures", async () => {
+  const home = mkdtempSync(join(tmpdir(), "myai-status-"));
+  tempDirs.push(home);
+  vi.stubEnv("MYAI_CODEX_HOME", home);
+  const node = join(home, "status.cjs");
+  const driver = new CodexDriver({ node });
+  writeFileSync(node, `if (process.env.CODEX_HOME !== __dirname || process.argv.slice(2).join(" ") !== "login status") process.exit(2);
+    console.error("Not logged in"); process.exit(1);`);
+  expect(await driver.loginStatus()).toBe("logged_out");
+  writeFileSync(node, 'console.error("Logged in using ChatGPT")');
+  expect(await driver.loginStatus()).toBe("ok");
+  writeFileSync(node, 'console.error("error"); process.exit(1)');
+  expect(await driver.loginStatus()).toBe("unknown");
 });
 
 const stubDriver: DriverAdapter = {

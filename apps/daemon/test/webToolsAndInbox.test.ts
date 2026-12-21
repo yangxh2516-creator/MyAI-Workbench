@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateRawSync } from "node:zlib";
@@ -12,6 +14,7 @@ import { SessionInvalidError, type DriverAdapter, type TurnInput } from "../src/
 import {
   extractTextFromHtml,
   fetchWebpage,
+  formatWebToolError,
   isPrivateOrReservedIp,
   isTextOnlyApiModel,
   searchWeb,
@@ -90,7 +93,7 @@ describe("API web tools, skill placement, and global inbox", () => {
     expect(new SessionInvalidError("no rollout", { safeToRetryWrite: true }).safeToRetryWrite).toBe(true);
   });
 
-  it("aggregates active runs, unresolved decisions, and pending proposals in store.listInbox()", () => {
+  it("keeps active runs out of pending decisions and proposals in store.listInbox()", () => {
     const dir = mkdtempSync(join(tmpdir(), "myai-inbox-"));
     const db = new Store(join(dir, "db.sqlite"));
     try {
@@ -109,7 +112,27 @@ describe("API web tools, skill placement, and global inbox", () => {
         content_md: "Choose A or B",
         choices_json: JSON.stringify([{ id: "a", label: "Option A" }]),
       });
+      const start = () => db.createRun({ work_id:work.id, room:"main", agent_id:"codex", envelope_snapshot:"" });
+      const run = start();
+      const kinds = () => db.listInbox().items.map(i=>i.kind).sort();
+      for (const status of ["queued","starting","running"] as const) {
+        if (status !== "queued") db.updateRunStatus(run.id,status);
+        expect(kinds()).toEqual(["decision","proposal"]);
+      }
+      const peer = start();
+      db.updateRunStatus(run.id,"stopped");
+      expect(kinds()).toEqual(["decision","proposal"]);
+      db.updateRunStatus(peer.id,"stopped");
+      expect(kinds()).toEqual(["decision","proposal","stopped"]);
+      const next=start();
+      expect(kinds()).toEqual(["decision","proposal"]);
+      const reply=db.addMessage({work_id:work.id,room:"main",sender_kind:"agent",sender_id:"codex",
+        run_id:next.id,content_md:"Result not exposed to the inbox"});
+      db.updateRunStatus(next.id,"completed");
+      expect(kinds()).toEqual(["completed","decision","proposal"]);
       const inbox = db.listInbox();
+      expect(inbox.items.find(i=>i.kind==="completed")?.message_id).toBe(reply.id);
+      expect(JSON.stringify(inbox)).not.toContain("Result not exposed");
       expect(inbox.items.some((i) => i.kind === "proposal" && i.work_id === work.id)).toBe(true);
       expect(inbox.items.some((i) => i.kind === "decision" && i.work_id === work.id)).toBe(true);
     } finally {
@@ -519,6 +542,159 @@ describe("API web tools, skill placement, and global inbox", () => {
     } finally {
       db.close();
       rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to Bing search when DuckDuckGo fails and unwraps Bing click URLs", async () => {
+    const encodedTarget = "a1" + Buffer.from("https://github.com/example/dsh-fish", "utf8").toString("base64url");
+    const bingHtml = `
+      <html><body><ol id="b_results">
+        <li class="b_algo">
+          <h2><a href="https://cn.bing.com/ck/a?u=${encodedTarget}">dsh-fish · GitHub</a></h2>
+          <p>Multi-layer memory plugin for DSH.</p>
+        </li>
+      </ol></body></html>`;
+    const attemptedHosts: string[] = [];
+    const out = await searchWeb("dsh-fish", new AbortController().signal, {
+      resolve: async () => [{ address: "204.79.197.200", family: 4 }],
+      request: async (target) => {
+        attemptedHosts.push(target.url.hostname);
+        if (target.url.hostname === "html.duckduckgo.com") {
+          throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        }
+        return { status: 200, headers: { "content-type": "text/html" }, body: Buffer.from(bingHtml, "utf8"), truncatedBytes: false };
+      },
+    });
+    const parsed = JSON.parse(out) as { engine: string; results: { title: string; url: string; snippet: string }[] };
+    expect(attemptedHosts).toEqual(["html.duckduckgo.com", "cn.bing.com"]);
+    expect(parsed.engine).toBe("bing");
+    expect(parsed.results).toEqual([
+      {
+        title: "dsh-fish · GitHub",
+        url: "https://github.com/example/dsh-fish",
+        snippet: "Multi-layer memory plugin for DSH.",
+      },
+    ]);
+  });
+
+  it("routes fetchWebpage through HTTP, HTTPS-CONNECT, and SOCKS5 proxies using pinned public IPs while keeping TLS/Host and blocking private targets", async () => {
+    const httpProxyHits: { url: string; host: string | undefined }[] = [];
+    const httpProxy = http.createServer((req, res) => {
+      httpProxyHits.push({ url: req.url ?? "", host: req.headers.host });
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<html><head><title>Via HTTP Proxy</title></head><body><p>Hello from HTTP proxy</p></body></html>");
+    });
+    const connectAuthorities: string[] = [];
+    httpProxy.on("connect", (req, clientSocket) => {
+      connectAuthorities.push(req.url ?? "");
+      clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+    });
+    await new Promise<void>((resolve) => httpProxy.listen(0, "127.0.0.1", resolve));
+    const httpPort = (httpProxy.address() as net.AddressInfo).port;
+
+    const socksTargets: string[] = [];
+    const socksProxy = net.createServer((sock) => {
+      let stage = 0;
+      sock.on("data", (chunk) => {
+        if (stage === 0 && chunk[0] === 0x05) {
+          stage = 1;
+          sock.write(Buffer.from([0x05, 0x00]));
+        } else if (stage === 1 && chunk[0] === 0x05 && chunk[1] === 0x01 && chunk[3] === 0x01) {
+          stage = 2;
+          const ip = `${chunk[4]}.${chunk[5]}.${chunk[6]}.${chunk[7]}`;
+          const port = chunk.readUInt16BE(8);
+          socksTargets.push(`${ip}:${port}`);
+          sock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+        } else if (stage === 2) {
+          stage = 3;
+          const body = "<html><head><title>Via SOCKS5</title></head><body><p>Hello from SOCKS5</p></body></html>";
+          sock.end(
+            `HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => socksProxy.listen(0, "127.0.0.1", resolve));
+    const socksPort = (socksProxy.address() as net.AddressInfo).port;
+
+    // Plain TCP listener pretending to be an https:// proxy — must receive TLS ClientHello (0x16), NEVER plaintext auth!
+    let tlsProxyFirstChunk = Buffer.alloc(0);
+    const fakeTlsProxy = net.createServer((sock) => {
+      sock.once("data", (chunk) => {
+        tlsProxyFirstChunk = Buffer.from(chunk);
+        sock.destroy();
+      });
+    });
+    await new Promise<void>((resolve) => fakeTlsProxy.listen(0, "127.0.0.1", resolve));
+    const tlsProxyPort = (fakeTlsProxy.address() as net.AddressInfo).port;
+
+    try {
+      const publicResolve = async () => [{ address: "93.184.216.34", family: 4 }];
+      const viaHttp = JSON.parse(
+        await fetchWebpage("http://example.com/guide", new AbortController().signal, {
+          resolve: publicResolve,
+          resolveProxy: async () => ({ kind: "http", host: "127.0.0.1", port: httpPort }),
+        }),
+      ) as { title: string; content: string };
+      expect(httpProxyHits).toEqual([{ url: "http://93.184.216.34/guide", host: "example.com" }]);
+      expect(viaHttp.title).toBe("Via HTTP Proxy");
+      expect(viaHttp.content).toContain("Hello from HTTP proxy");
+
+      // HTTPS target over HTTP CONNECT proxy must send pinned IP (93.184.216.34:443), not hostname
+      await expect(
+        fetchWebpage("https://example.com/secure", new AbortController().signal, {
+          resolve: publicResolve,
+          resolveProxy: async () => ({ kind: "http", host: "127.0.0.1", port: httpPort }),
+        }),
+      ).rejects.toThrow(/HTTP proxy CONNECT rejected/i);
+      expect(connectAuthorities).toEqual(["93.184.216.34:443"]);
+
+      // SOCKS5 proxy must receive ATYP=0x01 pinned IPv4 (93.184.216.34:80), not domain name
+      const viaSocks = JSON.parse(
+        await fetchWebpage("http://example.org/docs", new AbortController().signal, {
+          resolve: publicResolve,
+          resolveProxy: async () => ({ kind: "socks", host: "127.0.0.1", port: socksPort }),
+        }),
+      ) as { title: string; content: string };
+      expect(socksTargets).toEqual(["93.184.216.34:80"]);
+      expect(viaSocks.title).toBe("Via SOCKS5");
+      expect(viaSocks.content).toContain("Hello from SOCKS5");
+
+      // https:// proxy must start TLS handshake before sending Proxy-Authorization
+      await expect(
+        fetchWebpage("https://example.com/secret", new AbortController().signal, {
+          resolve: publicResolve,
+          resolveProxy: async () => ({
+            kind: "http",
+            host: "127.0.0.1",
+            port: tlsProxyPort,
+            tls: true,
+            authHeader: "Basic c2VjcmV0OnBhc3M=",
+          }),
+        }),
+      ).rejects.toThrow();
+      expect(tlsProxyFirstChunk.length).toBeGreaterThan(0);
+      expect(tlsProxyFirstChunk[0]).toBe(0x16); // TLS Handshake record
+      expect(tlsProxyFirstChunk.toString("latin1")).not.toContain("Proxy-Authorization");
+      expect(tlsProxyFirstChunk.toString("latin1")).not.toContain("c2VjcmV0OnBhc3M=");
+
+      // Private targets must still be rejected BEFORE touching any proxy
+      await expect(
+        fetchWebpage("http://127.0.0.1/secret", new AbortController().signal, {
+          resolveProxy: async () => ({ kind: "http", host: "127.0.0.1", port: httpPort }),
+        }),
+      ).rejects.toThrow(/Private or loopback/i);
+      expect(httpProxyHits).toHaveLength(1);
+
+      // Web tool errors must be sanitized and never leak local proxy addresses
+      expect(formatWebToolError(new Error("connect ECONNREFUSED 127.0.0.1:7897"))).toBe("Web request connection failed");
+      expect(formatWebToolError(new Error("HTTP proxy CONNECT rejected (HTTP/1.1 407)"))).toBe("Web request rejected by proxy");
+      expect(formatWebToolError(Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }))).toBe("Web request timed out");
+      expect(formatWebToolError(new Error("Web fetch failed (HTTP 412)"))).toBe("Web request failed (HTTP 412)");
+    } finally {
+      await new Promise<void>((resolve) => httpProxy.close(() => resolve()));
+      await new Promise<void>((resolve) => socksProxy.close(() => resolve()));
+      await new Promise<void>((resolve) => fakeTlsProxy.close(() => resolve()));
     }
   });
 });

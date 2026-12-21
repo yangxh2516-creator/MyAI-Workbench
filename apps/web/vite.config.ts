@@ -59,5 +59,7 @@ export async function devServerOptions(configPath?: string, override?: string): 
 
 export default defineConfig(async ({ command, mode }) => ({
   plugins: [react(), tailwindcss()],
+  // The packaged daemon allows local fonts only, including small KaTeX glyph sets.
+  build: { rollupOptions:{input:{app:"index.html",mobile:"mobile/index.html"}}, assetsInlineLimit: (file: string) => file.endsWith(".woff2") ? false : undefined },
   server: command === "serve" && mode !== "test" ? await devServerOptions() : undefined,
 }));

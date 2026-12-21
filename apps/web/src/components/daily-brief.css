@@ -1,0 +1,64 @@
+.db-dialog {
+  margin:auto; width:min(820px,94vw); max-height:88dvh; padding:0 24px 20px;
+  color:var(--text-primary); background:var(--bg-canvas); border:1px solid var(--border-hairline);
+  border-radius:14px; box-shadow:0 20px 80px #0003; overflow:auto; overflow-wrap:anywhere;
+  font-size:13px; line-height:1.55; font-variant-numeric:tabular-nums; overscroll-behavior:contain;
+}
+.db-dialog::backdrop { background:rgb(10 12 15 / 50%); }
+.db-dialog :focus-visible { outline:2px solid var(--accent-primary); outline-offset:1px; }
+.db-dialog :is(button,select,label,input[type=checkbox]):not(:disabled) { cursor:pointer; }
+.db-dialog :disabled { opacity:.6; }
+.db-dialog :is(header,.db-date,button,.db-intro,.db-controls,.db-jumps,.db-people,.db-controls label) {
+  display:flex; align-items:center; gap:6px;
+}
+.db-dialog header {
+  position:sticky; top:0; background:var(--bg-canvas); padding:14px 0; z-index:2;
+  border-bottom:1px solid var(--border-hairline); flex-wrap:wrap;
+}
+.db-dialog h2 { font-size:17px; font-weight:650; margin-right:auto; }
+.db-dialog h3,.db-dialog strong,.db-dialog h4 { font-weight:600; }
+.db-dialog :is(.db-intro,.db-controls,.db-jumps,.db-people) { flex-wrap:wrap; }
+.db-dialog .db-intro { justify-content:space-between; margin:20px 0 10px; }
+.db-dialog :is(small,p,.db-traces time) { font-size:12px; color:var(--text-secondary); }
+.db-dialog .db-hint,.db-dialog p { margin:14px 0 0; }
+.db-dialog button { border-radius:6px; padding:6px 8px; text-align:left; color:var(--text-secondary); }
+.db-dialog button:hover:not(:disabled) { color:var(--text-primary); background:var(--bg-hover); }
+.db-dialog svg { flex:none; width:15px; height:15px; }
+.db-dialog :is(input:not([type=checkbox]),select) { min-width:0; padding:6px 8px; background:var(--bg-panel);
+  color:var(--text-primary); border:1px solid var(--border-strong); border-radius:7px; }
+.db-dialog .db-controls { gap:10px; margin:18px 0 12px; }
+.db-controls input[type=search] { flex:1; min-width:100px; }
+.db-controls label { font-size:12px; }
+.db-numbers { display:grid; grid-template-columns:1fr 1fr 1.45fr 1fr 1.2fr; gap:10px; }
+.db-numbers div { min-width:0; color:var(--text-secondary); font-size:12px; }
+.db-numbers strong { display:block; font-size:clamp(16px,2.5vw,22px); color:var(--text-primary); }
+.db-dialog .db-people { margin:10px 0; gap:8px; }
+.db-people button { font-size:12px; border:1px solid var(--border-hairline); }
+.db-people b { color:var(--status-warn); font-weight:500; }
+.db-people button[aria-pressed=true] { border-color:var(--accent-primary); color:var(--accent-primary); }
+.db-work { border-top:1px solid var(--border-hairline); padding:5px 0; }
+.db-work:last-of-type { border-bottom:1px solid var(--border-hairline); }
+.db-dialog .db-row { width:100%; display:grid; grid-template-columns:18px minmax(0,1fr) 21% 22%; gap:10px; padding:9px 5px; }
+.db-row[aria-expanded=true] svg { transform:rotate(90deg); }
+.db-row span strong { color:var(--text-primary); }
+.db-row small { display:block; }
+.db-row span:last-child { text-align:right; }
+.db-row progress { height:4px; width:90%; display:block; accent-color:var(--accent-primary); margin-top:5px; }
+.db-details { padding:2px 6px 10px 33px; }
+.db-jumps button { font-size:12px; color:var(--accent-primary); padding:5px; }
+.db-bullet { display:grid; grid-template-columns:minmax(80px,20%) 1fr; margin:7px 0; }
+.db-bullet b { font-weight:450; color:var(--text-secondary); }
+.db-traces { border-left:2px solid var(--border-hairline); padding-left:14px; margin-top:14px; }
+.db-traces h4 { font-size:12px; margin-bottom:5px; }
+.db-dialog .db-traces button { display:grid; grid-template-columns:42px 1fr 1fr 15%; font-size:12px; width:100%; }
+.db-traces button small { text-align:right; }
+.db-traces button:not(:disabled) small { color:var(--accent-primary); }
+@media(max-width:620px){
+ .db-dialog { padding-inline:12px; }
+ .db-dialog .db-date { order:2; flex-basis:100%; justify-content:center; }
+ .db-numbers { grid-template-columns:repeat(3,1fr); }
+ .db-details { padding-left:4px; }
+ .db-dialog .db-row { gap:6px; grid-template-columns:16px minmax(0,1fr) 19% 26%; }
+}
+.db-dialog button.db-plan-link { color:var(--accent-primary); padding:2px 3px; margin-left:-3px; min-height:26px; }
+.db-dialog .db-plan-link svg { width:13px; height:13px; }

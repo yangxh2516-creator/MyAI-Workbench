@@ -96,6 +96,8 @@ export class Reviews {
   private async inspect(r:Review):Promise<Environment> {
     const root=this.store.getWork(r.work_id)?.root_path;
     const origin=JSON.parse(r.history_json)[0];
+    if(!origin||typeof origin!=="object"||origin.action!=="create")
+      return envResult("waiting_env","缺少复核创建记录，请从原交付重新发起复核");
     if (!root) return origin.root || r.target_ref ? envResult("waiting_env","工作目录未绑定") : envResult("unverified","纯讨论工作");
     try {
       checkWorkspace(root,this.config);
@@ -168,6 +170,7 @@ export class Reviews {
   async retry(work:string,id:string) {
     const r=this.store.review(work,id);
     const prior=r.review_run_id && this.store.getRun(r.review_run_id);
+    if(prior)this.store.requireChecked(prior);
     const unfinished=r.verdict==="pending" && prior && prior.ended_at!==null;
     if (!unfinished && !["waiting_env","needs_reconfirm"].includes(r.verdict)) throw new StoreConflict("当前状态无法重试");
     return this.launch(r);
@@ -190,8 +193,10 @@ export class Reviews {
     const source=r.source_msg_id ? this.store.getMessage(r.work_id,r.source_msg_id).content_md : "";
     const available:Evidence[]=JSON.parse(r.evidence_json);
     const evidenceList=available.filter(e=>e.status==="valid").slice(-32).map(e=>({id:e.id,provenance:e.provenance,label:e.label.slice(0,240),exit_code:e.exit_code,sha256:e.output_sha256}));
-    const prompt=["以只读模式独立复核交付。区分实际观测与转述。末尾可附 myai-action JSON：",
-      '{"review_verdict":{"verdict":"approved 或 changes_requested","summary":"结论依据"}}',
+    // Preserve the leading sentinel matched by the orphan-fork privacy migration.
+    const prompt=["以只读模式独立复核交付。区分实际观测与转述。仅在引用已有成功系统回执 ID 且能支持结论时提交 approved，否则明确待查。summary 中每项结论另起一行写 依据｜支持或反例｜结论｜出处｜方法｜结果｜局限｜下一步。",
+      "末尾可附 myai-action JSON：",
+      '{"review_verdict":{"verdict":"approved 或 changes_requested","summary":"结论依据","evidence_ids":[]}}',
       "Target: "+(r.target_ref ?? "—"),"Existing evidence (cite IDs you rely on in review_verdict.evidence_ids): "+JSON.stringify(evidenceList),"Files: "+r.changed_files_json,"Focus: "+r.focus_notes,source,diff].join("\n");
     const guard=async()=>{
       const fresh=this.store.review(r.work_id,r.id);
@@ -207,11 +212,14 @@ export class Reviews {
       if (this.store.review(r.work_id,r.id).verdict!=="pending") throw new StoreConflict("复核已变更");
     };
     try { return this.store.transaction(()=>{
+      // A user may reopen a recovery check while the environment is inspected.
+      const prior=r.review_run_id&&this.store.getRun(r.review_run_id);
+      if(prior)this.store.requireChecked(prior);
       const sourceHashes = this.store.sourceFactHashes(r.work_id, r.source_msg_id, r.source_run_id);
       const msg=this.store.addMessage({work_id:r.work_id,room:r.reviewer_agent_id,sender_kind:"human",sender_id:"human",...(r.source_msg_id ? {quoted_msg_id:r.source_msg_id} : {}),content_md:prompt});
       if (sourceHashes.length) this.store.tagMessageFactHashes(r.work_id, msg.id, sourceHashes);
       const ticket=this.runner.dispatch({work_id:r.work_id,room:r.reviewer_agent_id,agent_id:r.reviewer_agent_id,
-        trigger_msg_id:msg.id,access_mode:"read",reviewGuard:guard});
+        trigger_msg_id:msg.id,access_mode:"read",reviewGuard:guard,origin:{parent:r.source_run_id,relation:"review"}});
       return this.store.revise(r,{...env,review_run_id:ticket.id,verdict:"pending",verdict_summary:""},"dispatch",{run:ticket.id,checked_head:env.env_checked_head,clean:env.env_worktree_clean});
     }); } catch (error) {
       return this.store.revise(r,{...envResult("waiting_env",String(error)),verdict:"waiting_env"},"dispatch_blocked");
@@ -221,6 +229,12 @@ export class Reviews {
     const r=this.store.review(input.work_id,input.review_id);
     const by="human", now=Date.now();
     const evidence:Evidence[]=JSON.parse(r.evidence_json);
+    if(input.action==="regroup"){
+      const entry=evidence.find(e=>e.id===input.evidence_id && e.status==="valid" && e.provenance==="reported");
+      if(!entry)throw new StoreConflict("找不到可修订的依据");
+      entry.source_groups={...entry.source_groups,[input.index]:input.group};
+      return this.store.revise(r,{evidence_json:JSON.stringify(evidence)},"regroup",{by,evidence_id:entry.id,index:input.index,group:input.group});
+    }
     if (input.action==="report") {
       evidence.push({id:randomUUID(),provenance:"reported",label:input.detail,status:"valid"});
       return this.store.revise(r,{evidence_json:JSON.stringify(evidence)},"report",{by});

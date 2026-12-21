@@ -242,3 +242,55 @@ describe("GeminiDriver effort conflict guard & Store.retractMessage", () => {
     }
   });
 });
+
+it("preserves a relay answer posted after an unseen human interjection, including its run", () => {
+  const db = new Store(":memory:");
+  try {
+    const work = db.createWork({title:"Relay",members:["claude","codex"]});
+    const key = {work_id:work.id,room:"main" as const};
+    const trigger = db.addMessage({...key,sender_id:"claude",sender_kind:"agent",content_md:"handoff"});
+    const run = db.createRun({...key,agent_id:"codex",trigger_msg_id:trigger.id,
+      prompt_upto_msg_id:trigger.id,envelope_snapshot:"{}"});
+    db.updateRunStatus(run.id,"running");
+    const note = db.addMessage({...key,sender_id:"human",sender_kind:"human",content_md:"resend me"});
+    expect(() => db.retractMessage(work.id,"main",note.id)).toThrow();
+    const answer = db.addMessage({...key,sender_id:"codex",sender_kind:"agent",run_id:run.id,content_md:"original answer"});
+    db.updateRunStatus(run.id,"completed");
+    expect(db.retractMessage(work.id,"main",note.id)).toEqual({content_md:"resend me",deleted_count:1});
+    expect(db.listMessages(work.id,"main").map(m=>m.id)).toEqual([trigger.id,answer.id]);
+    expect(db.getRun(run.id)?.status).toBe("completed");
+    expect(db.getMessage(work.id,answer.id).run_id).toBe(run.id);
+  } finally { db.close(); }
+});
+
+it("checks actual prompt boundaries and only accepts a current multi-message confirmation", () => {
+  const db = new Store(":memory:");
+  try {
+    const work = db.createWork({ title:"Mixed", members:["codex","claude"] });
+    const key = {work_id:work.id, room:"main" as const};
+    const user = { ...key, sender_id:"human", sender_kind:"human" as const };
+    const trigger = db.addMessage({...user, content_md:"first"});
+    const note = db.addMessage({...user, content_md:"second"});
+    const reply = (upto:number|null) => {
+      const run = db.createRun({...key,agent_id:"codex",trigger_msg_id:trigger.id,
+        prompt_upto_msg_id:upto,envelope_snapshot:"{}"});
+      const msg = db.addMessage({...key,sender_id:"codex",sender_kind:"agent",run_id:run.id,content_md:"reply"});
+      db.updateRunStatus(run.id,"completed");
+      return {run,msg};
+    };
+    const independent = reply(trigger.id);
+    const dependent = reply(note.id);
+    const preview = db.retractMessage(work.id,"main",note.id);
+    expect(preview).toMatchObject({deleted_count:0,preview:{additional:1,replies:1}});
+    expect(db.listMessages(work.id,"main")).toHaveLength(4);
+    reply(null);
+    expect(() => db.retractMessage(work.id,"main",note.id,preview.preview!.token)).toThrow(/消息已变化/);
+    expect(db.listMessages(work.id,"main")).toHaveLength(5);
+    const next = db.retractMessage(work.id,"main",note.id);
+    expect(next.preview).toMatchObject({additional:2,replies:2});
+    expect(db.retractMessage(work.id,"main",note.id,next.preview!.token).deleted_count).toBe(3);
+    expect(db.listMessages(work.id,"main").map(m=>m.id)).toEqual([trigger.id,independent.msg.id]);
+    expect(db.getRun(independent.run.id)?.status).toBe("completed");
+    expect(db.getRun(dependent.run.id)).toBeUndefined();
+  } finally { db.close(); }
+});

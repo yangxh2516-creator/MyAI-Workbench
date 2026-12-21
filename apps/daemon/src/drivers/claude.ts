@@ -4,6 +4,7 @@ import { mkdir, writeFile, unlink } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { PathMapping } from "../paths.ts";
+import {claudeWindows,resetISO} from "./claudeQuota.ts";
 import { usageEvents } from "./usage.ts";
 import type { ProviderCapabilities } from "@myai/shared/capabilities";
 import { LocalDriver, localCommand, ProcessDriver, childEnv, array, object, problem, exec, type Decoder } from "./spawn.ts";
@@ -195,13 +196,13 @@ class WarmClaudeWorker {
     if (this.lineQueue.length > 0) return Promise.resolve(this.lineQueue.shift()!);
     if (this.dead) return Promise.resolve(null);
     return new Promise<string | null>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = timeoutMs > 0 ? setTimeout(() => {
         if (this.waiter === onLine) this.waiter = null;
         reject(new Error("AI 响应超时"));
-      }, timeoutMs);
-      timer.unref?.();
+      }, timeoutMs) : undefined;
+      timer?.unref?.();
       const onLine = (line: string | null) => {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         resolve(line);
       };
       this.waiter = onLine;
@@ -248,6 +249,7 @@ async function* runWarmClaudeTurn(
   active: Map<string, { ready: boolean; stop(): Promise<void> }>,
   idleTimeoutMs: number,
   spawnWorker: () => Promise<WarmClaudeWorker>,
+  takePendingStop: (runId: string) => boolean = () => false,
 ): AsyncGenerator<DriverEvent> {
   const baseKey = claudeWarmKey(turn);
   const lookupKey = turn.sessionRef ? `${baseKey}\0${turn.sessionRef}` : null;
@@ -299,6 +301,8 @@ async function* runWarmClaudeTurn(
   active.set(turn.runId, activeEntry);
 
   try {
+    // A stop that arrived while the worker was being acquired; finally discards the worker.
+    if (takePendingStop(turn.runId)) return;
     worker.child.stdin.write(claudeStreamUserLine(turn));
     if (worker.initialized) {
       yield { kind: "turn_started" };
@@ -388,6 +392,11 @@ export class LocalClaudeDriver extends LocalDriver {
     await Promise.allSettled(workers.map((w) => w.kill().finally(() => this.allWorkers.delete(w))));
   }
   override async *runTurn(turn: TurnInput): AsyncGenerator<DriverEvent> {
+    try { yield* this.runTurnInner(turn); }
+    finally { this.pendingStops.delete(turn.runId); }
+  }
+  private async *runTurnInner(turn: TurnInput): AsyncGenerator<DriverEvent> {
+    if (this.takePendingStop(turn.runId)) return;
     if (!turn.warmProcess || turn.frozenMaterialsOnly || (turn.systemPrompt && !acceptsSystemPrompt(turn.systemPrompt))) {
       yield* super.runTurn(turn);
       return;
@@ -398,12 +407,15 @@ export class LocalClaudeDriver extends LocalDriver {
       const call = localCommand(this.command, args);
       if (turn.cwd) await mkdir(turn.cwd, { recursive: true });
       return new WarmClaudeWorker(call.file, call.args, turn.cwd, childEnv(this.apiKeyEnvs), (pid) => this.killWindowsTree(pid));
-    });
+    }, (id) => this.takePendingStop(id));
   }
 }
 
 export class ClaudeDriver extends ProcessDriver {
   readonly capabilities = claudeCapabilities;
+  // Over SSH, killing local ssh before the remote wrapper registers its process
+  // group can orphan the remote CLI, so keep the original Early Stop gate here.
+  readonly stopsOnlyWhenReady = true;
   private readonly warmPool = new Map<string, WarmClaudeWorker>();
   private readonly allWorkers = new Set<WarmClaudeWorker>();
   constructor(private readonly settings: Settings) { super(); }
@@ -433,6 +445,11 @@ export class ClaudeDriver extends ProcessDriver {
     await Promise.allSettled(workers.map((w) => w.kill().finally(() => this.allWorkers.delete(w))));
   }
   override async *runTurn(turn: TurnInput): AsyncGenerator<DriverEvent> {
+    try { yield* this.runTurnInner(turn); }
+    finally { this.pendingStops.delete(turn.runId); }
+  }
+  private async *runTurnInner(turn: TurnInput): AsyncGenerator<DriverEvent> {
+    if (this.takePendingStop(turn.runId)) return;
     if (!turn.warmProcess || turn.frozenMaterialsOnly || (turn.systemPrompt && !acceptsSystemPrompt(turn.systemPrompt))) {
       yield* super.runTurn(turn);
       return;
@@ -453,7 +470,7 @@ export class ClaudeDriver extends ProcessDriver {
         remoteRunId,
         () => this.stopRemote(remoteRunId),
       );
-    });
+    }, (id) => this.takePendingStop(id));
   }
   async health() {
     let sshConnected = false;
@@ -502,6 +519,11 @@ function decodeClaude(turn: TurnInput): Decoder {
         }
         if (typeof f.session_id === "string") events.push({ kind: "session_ref", ref: f.session_id });
       }
+      if (f.type === "system" && f.subtype === "status" && (f.status==="compacting" || f.status===null)) {
+        events.push({kind:"context_compaction",active:f.status==="compacting"});
+      } else if (f.type==="system" && f.subtype==="compact_boundary") {
+        events.push({kind:"context_compaction",active:false});
+      }
       if (f.type === "system" && f.subtype === "thinking_tokens") {
         events.push({ kind: "reasoning", text: "" });
       }
@@ -533,9 +555,10 @@ function decodeClaude(turn: TurnInput): Decoder {
         }
       }
       const rate = object(f.rate_limit_info);
-      if (f.type === "rate_limit_event" && rate.status === "rejected") {
-        events.push({ kind: "usage_limit", text: "rate limit", resetAt: typeof rate.resetsAt === "number"
-          ? new Date(rate.resetsAt * 1000).toISOString() : undefined });
+      if (f.type === "rate_limit_event") {
+        const windows=claudeWindows({...rate,unifiedWindows:rate.unifiedWindows??rate.unified_windows??f.rate_limits});
+        if(windows.length) events.push({kind:"claude_quota",windows});
+        if(rate.status==="rejected")events.push({kind:"usage_limit",text:"rate limit",resetAt:resetISO(rate.resetsAt)});
       }
       if (f.type === "result") {
         let contextWindow: number | undefined;

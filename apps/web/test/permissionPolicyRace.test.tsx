@@ -133,7 +133,7 @@ describe("permission policy race & send ordering", () => {
     vi.spyOn(apiModule.api, "listWorkflows").mockResolvedValue([]);
     vi.spyOn(apiModule.api, "listSlashCommands").mockResolvedValue([]);
     vi.spyOn(apiModule.api, "listMessages").mockResolvedValue([]);
-    vi.spyOn(apiModule.api, "listRuns").mockResolvedValue([]);
+    vi.spyOn(apiModule.api, "listRuns").mockResolvedValue({ runs: [], total: 0, has_more: false });
     vi.spyOn(apiModule.api, "listBoard").mockResolvedValue([]);
     vi.spyOn(apiModule.api, "listBlindGroups").mockResolvedValue([]);
     vi.spyOn(apiModule.api, "listReviews").mockResolvedValue({ reviews: [], current_head: null, pending_decisions: [] });

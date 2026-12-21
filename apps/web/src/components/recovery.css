@@ -1,0 +1,11 @@
+.rc-dialog header small { max-width:50%; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
+.rc-tabs,.rc-row,.rc-title,.rc-links { display:flex; align-items:center; gap:8px; }
+.rc-tabs { flex-wrap:wrap; margin-bottom:8px; }
+.rc-tabs button:last-child,.rc-links small,.rc-title span { margin-left:auto; }
+.rc-tabs button[aria-pressed=true] { font-weight:600; background:var(--accent-soft); }
+.rc-dialog article { border-top:1px solid var(--border-hairline); padding:16px 0; }
+.rc-links { flex-wrap:wrap; margin:8px 0; }
+.rc-links small,.rc-row small { color:var(--text-secondary); font-size:12px; }
+.rc-title span { color:var(--accent-primary); flex:none; }
+.rc-row { justify-content:space-between; }
+.rc-row select { flex:1; }

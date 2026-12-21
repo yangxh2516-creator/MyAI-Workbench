@@ -241,6 +241,26 @@ it("runs streamed tools under the Runner write snapshot and totals usage across 
   } finally { db.close(); await rm(root,{recursive:true,force:true}); }
 });
 
+it("shortens older large retrievals after three intact rounds without breaking tool pairs", async () => {
+  const root = await mkdtemp(join(tmpdir(),"myai-api-rollover-"));
+  try {
+    const content = "start" + "x".repeat(30000) + "end";
+    await writeFile(join(root, "large.txt"), content);
+    const fetcher = vi.fn<typeof fetch>();
+    for (const id of ["a","b","c","d"]) fetcher.mockResolvedValueOnce(toolFrame("read_file",{path:"large.txt"},id));
+    fetcher.mockResolvedValueOnce(responseFrames([{choices:[{delta:{content:"done"},finish_reason:"stop"}]}]));
+    vi.stubGlobal("fetch",fetcher);
+    for await (const _ of driver.runTurn({...turn, workspaceRoot:root})) { /* drain */ }
+    const results = (i:number) => JSON.parse(String(fetcher.mock.calls[i]![1]?.body)).messages
+      .filter((m:{role:string}) => m.role === "tool") as {tool_call_id:string;content:string}[];
+    expect(results(3)[0]!.content).toBe(content);
+    expect(results(4).map(m => m.tool_call_id)).toEqual(["a","b","c","d"]);
+    expect(results(4)[0]!.content).toMatch(/^start.*已缩短.*end$/s);
+    expect(results(4)[0]!.content.length).toBeLessThan(1024);
+    expect(results(4).slice(1).every(m => m.content === content)).toBe(true);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
 it("restricts tools to bound, opted-in workspaces and enforces read-only calls",async () => {
   const root = await mkdtemp(join(tmpdir(),"myai-api-read-"));
   try {

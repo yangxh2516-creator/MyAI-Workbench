@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -327,4 +327,68 @@ process.stdin.once("data", () => {
   } finally {
     await realGemini.dispose();
   }
+});
+
+it.each([
+  ["main","write","full_access","choose","write",true],
+  ["main","write","workspace_write","respond","write",false],
+  ["room","write","full_access","respond","write",true],
+  ["room","write","workspace_write","choose","write",false],
+  ["main","write","read_only","choose","read",false],
+  ["room","read","full_access","choose","read",false],
+  ["main","read","workspace_write","respond","read",false],
+  ["main","write","full_access","legacy","write",true],
+  ["room","write","full_access","legacy","write",true],
+] as const)("human decision %s %s -> %s %s respects both source and current policy",async(mode,sourceAccess,policy,method,accessMode,fullAccess)=>{
+  const work=(await api("POST","/api/works",{title:"Cards",members:["claude","codex"],root_path:join(dir,"repo"),write_policy:"full_access"})).data;
+  const path="/api/works/"+work.id+"/messages";
+  // Reproduce the reported sequence in the same work and with the same engine.
+  const afterDraft=mode==="main" && method==="choose" && policy==="full_access";
+  if(afterDraft) {
+    codex.enqueue({kind:"text_delta",text:"独立草稿"});
+    const draft=await api("POST",path,{mode:"room",room:"codex",plan_scope:"project",include_cross_room_notes:true,
+      access_mode:"read",content_md:"[MyAI Plan] 整理整个项目"});
+    expect(draft.status).toBe(200);
+    await vi.waitFor(()=>expect(db.getRun(draft.data.runs[0].id)?.status).toBe("completed"));
+    expect(codex.calls[0]).toMatchObject({accessMode:"read",fullAccess:false,frozenMaterialsOnly:true});
+    expect(db.getWork(work.id)?.write_policy).toBe("full_access");
+  }
+  const action={...(method!=="legacy" && {question:{mode:"required",question:"是否安装？"}}),
+    choices:[{id:"allow",label:"允许并安装，保留现有授权"},{id:"deny",label:"不安装"}]};
+  codex.enqueue({kind:"text_delta",text:"等待答复。\n```myai-action\n"+JSON.stringify(action)+"\n```"});
+  const sent=await api("POST",path,{mode,...(mode==="room"?{room:"codex"}:{targets:["codex"]}),
+    content_md:"整理桌面程序",access_mode:sourceAccess});
+  expect(sent.status).toBe(200);
+  await vi.waitFor(()=>expect(db.getRun(sent.data.runs[0].id)?.status).toBe("completed"));
+  const card=db.listMessages(work.id,mode==="room"?"codex":"main").at(-1)!;
+  if(method!=="legacy") expect(card.decision_card?.mode).toBe("required");
+  else expect(card.decision_card).toBeUndefined();
+  db.updateWork(work.id,{write_policy:policy});
+  codex.enqueue({kind:"text_delta",text:"已收到"});
+  const response=await api("POST",path+"/"+card.id+(method==="respond"?"/respond":"/choose"),
+    method==="respond"?{answer:"只执行已确认的内容"}:{choice_id:"allow"});
+  expect(response.status).toBe(200);
+  await vi.waitFor(()=>expect(codex.calls).toHaveLength(afterDraft?3:2));
+  expect(codex.calls.at(-2)?.accessMode).toBe(sourceAccess);
+  expect(codex.calls.at(-1)).toMatchObject({accessMode,fullAccess,frozenMaterialsOnly:false});
+  expect(db.getRun(codex.calls.at(-1)!.runId!)?.access_mode).toBe(accessMode);
+  expect(db.getWork(work.id)?.write_policy).toBe(policy);
+  expect(claude.calls).toHaveLength(0);
+});
+
+it("does not renew one-shot full access through a question card",async()=>{
+  const work=(await api("POST","/api/works",{title:"Once",members:["claude","codex"],root_path:join(dir,"repo"),write_policy:"read_only"})).data;
+  const trigger=db.addMessage({work_id:work.id,room:"codex",sender_kind:"human",sender_id:"human",content_md:"仅本次"});
+  const action={question:{mode:"required",question:"继续吗？"},choices:[{id:"yes",label:"继续"},{id:"no",label:"暂停"}]};
+  codex.enqueue({kind:"text_delta",text:"\n```myai-action\n"+JSON.stringify(action)+"\n```"});
+  const result=await runner.dispatch({work_id:work.id,room:"codex",agent_id:"codex",trigger_msg_id:trigger.id,
+    access_mode:"write",oneShotFullAccess:true}).done;
+  expect(codex.calls[0]).toMatchObject({accessMode:"write",fullAccess:true});
+  expect(result.message?.decision_card?.mode).toBe("required");
+  codex.enqueue({kind:"text_delta",text:"只读答复"});
+  const response=await api("POST","/api/works/"+work.id+"/messages/"+result.message!.id+"/choose",{choice_id:"yes"});
+  expect(response.status).toBe(200);
+  await vi.waitFor(()=>expect(codex.calls).toHaveLength(2));
+  expect(codex.calls[1]).toMatchObject({accessMode:"read",fullAccess:false,allowWriteBash:false});
+  expect(db.getWork(work.id)?.write_policy).toBe("read_only");
 });

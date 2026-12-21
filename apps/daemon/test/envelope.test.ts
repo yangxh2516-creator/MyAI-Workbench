@@ -16,7 +16,7 @@ it("selects active rules and accurately describes changes since the injected ver
     for (const full of [buildEnvelope(board(), "main", true, session), buildEnvelope(board(), "main", false),
       buildEnvelope(board(), "main", false, { ...session, turns_since_full_board: 6 })]) {
       expect(full.full).toBe(true);
-      for (const term of ["目标与红线", "角色与分工", "踩坑演进", "语言", "pushback", "没有单间上下文"]) expect(full.prefix + full.suffix).toContain(term);
+      for (const term of ["目标与红线", "角色与分工", "踩坑演进", "语言", "pushback", "没有单间上下文", "ask_peer", "派到对方单间"]) expect(full.prefix + full.suffix).toContain(term);
     }
     db.updateBoardItem(work.id, "old", { content: "修订" });
     db.deleteBoardItem(work.id, "gone");

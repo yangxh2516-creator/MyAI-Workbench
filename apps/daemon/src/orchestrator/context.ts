@@ -29,16 +29,26 @@ export interface CrossRoomNotesResult {
   loadedIds: number[];
 }
 
+// Number the complete transcript before selecting inputs, trimming history or masking facts.
+export function transcriptNumbers(messages: Iterable<{id:number; sender_kind:string}>) {
+  const numbers = new Map<number, number>();
+  for (const m of messages) if (m.sender_kind !== "system") numbers.set(m.id, numbers.size + 1);
+  return numbers;
+}
+
+function numberedAuthor(name: string, number?: number) {
+  return number == null ? name : name + " #" + number;
+}
+
 export function buildCrossRoomNotesWithMeta(
   messages: readonly Message[],
   direction: "solo_to_main" | "main_to_solo",
   budget = CROSS_ROOM_CHAR_BUDGET,
   selectedIds?: readonly number[],
   senderLabels?: ReadonlyMap<string, string>,
+  seqById: ReadonlyMap<number, number> = transcriptNumbers(messages),
 ): CrossRoomNotesResult {
   if (!messages.length || budget <= 0) return { text: "", loadedIds: [] };
-  const seqById = new Map<number, number>();
-  messages.forEach((m, idx) => seqById.set(m.id, idx + 1));
   const senderName = (m: Pick<Message, "sender_kind" | "sender_id">) =>
     m.sender_kind === "agent" ? (senderLabels?.get(m.sender_id) || m.sender_id) : m.sender_id;
 
@@ -57,7 +67,7 @@ export function buildCrossRoomNotesWithMeta(
     const loadedIds: number[] = [];
     let used = 0;
     for (const m of chosen) {
-      const entry = `[圆桌 #${seqById.get(m.id) ?? m.id} · ${senderName(m)}] ${m.content_md}`;
+      const entry = `[${numberedAuthor("圆桌",seqById.get(m.id))} · ${senderName(m)}] ${m.content_md}`;
       const avail = effectiveBudget - used - (parts.length ? 1 : 0);
       if (avail <= 0) break;
       const clipped = entry.length > avail ? entry.slice(0, avail) + "…" : entry;
@@ -97,7 +107,7 @@ export function buildCrossRoomNotesWithMeta(
   );
   if (!eligible.length) return { text: "", loadedIds: [] };
   if (direction === "solo_to_main" && anchoredConclusion) {
-    const anchorEntry = `[${senderName(anchoredConclusion)} #${seqById.get(anchoredConclusion.id) ?? anchoredConclusion.id}] ${anchoredConclusion.content_md}`;
+    const anchorEntry = `[${numberedAuthor(senderName(anchoredConclusion),seqById.get(anchoredConclusion.id))}] ${anchoredConclusion.content_md}`;
     const pinned = anchorEntry.length > budget ? anchorEntry.slice(0, budget) + "…" : anchorEntry;
     let remaining = budget - pinned.length;
     const tailParts: string[] = [];
@@ -105,7 +115,7 @@ export function buildCrossRoomNotesWithMeta(
     for (let i = eligible.length - 1; i >= 1; i--) {
       const m = eligible[i]!;
       if (m.id === anchoredConclusion.id) continue;
-      const entry = `[${senderName(m)} #${seqById.get(m.id) ?? m.id}] ${m.content_md}`;
+      const entry = `[${numberedAuthor(senderName(m),seqById.get(m.id))}] ${m.content_md}`;
       const available = remaining - 1;
       if (available <= 0) break;
       if (entry.length > available && tailParts.length) break;
@@ -132,7 +142,7 @@ export function buildCrossRoomNotesWithMeta(
   let used = 0;
   for (let i = eligible.length - 1; i >= 0; i--) {
     const m = eligible[i]!;
-    const entry = `[${senderName(m)} #${seqById.get(m.id) ?? m.id}] ${m.content_md}`;
+    const entry = `[${numberedAuthor(senderName(m),seqById.get(m.id))}] ${m.content_md}`;
     const available = budget - used - (parts.length ? 1 : 0);
     if (available <= 0) break;
     if (entry.length > available && parts.length) break;
@@ -175,19 +185,56 @@ export function buildCrossRoomNotes(
   return buildCrossRoomNotesWithMeta(messages, direction, budget, selectedIds, senderLabels).text;
 }
 
+export interface QueuedInputs {
+  deferred: ReadonlySet<number>;
+  candidates: ReadonlyMap<number,string>;
+}
+
+function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+function sliceByUtf8Bytes(text: string, maxBytes: number): string {
+  if (!Number.isFinite(maxBytes)) return text;
+  if (maxBytes <= 0) return "";
+  if (utf8Bytes(text) <= maxBytes) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (utf8Bytes(text.slice(0, mid)) <= maxBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  if (lo > 0) {
+    const code = text.charCodeAt(lo - 1);
+    if (code >= 0xd800 && code <= 0xdbff) lo -= 1;
+  }
+  return text.slice(0, lo);
+}
+
+const MANIFEST_HEADER_RESERVE_BYTES = 192;
+
 export function buildContext(messages: readonly Message[], agent: AgentId, cursor: number,
   rebuild: boolean, trigger: number | null, deliveries:ReadonlyMap<number,string> = new Map(),
-  budget = CONTEXT_CHAR_BUDGET, senderLabels?: ReadonlyMap<string, string>) {
-  const seqById = new Map<number, number>();
-  messages.forEach((m, idx) => seqById.set(m.id, idx + 1));
-  const num = (id: number) => seqById.get(id) ?? id;
+  budget = CONTEXT_CHAR_BUDGET, senderLabels?: ReadonlyMap<string, string>, queue?:QueuedInputs,
+  seqById: ReadonlyMap<number, number> = transcriptNumbers(messages), maxBytes?: number) {
+  const byteBudget = maxBytes !== undefined && Number.isFinite(maxBytes)
+    ? Math.max(0, maxBytes - MANIFEST_HEADER_RESERVE_BYTES)
+    : Infinity;
+  const clip = (text: string, maxChars: number, maxUtf8Bytes: number) => {
+    const byChars = Number.isFinite(maxChars) ? text.slice(0, Math.max(0, maxChars)) : text;
+    return sliceByUtf8Bytes(byChars, maxUtf8Bytes);
+  };
   const senderName = (m: Message) =>
     m.sender_kind === "agent" ? (senderLabels?.get(m.sender_id) || m.sender_id) : m.sender_id;
-  const line = (m:Message, max = Infinity) => {
-    const body = "[" + senderName(m) + " #" + num(m.id) + "] " + m.content_md;
+  const line = (m:Message, max = Infinity, maxUtf8Bytes = Infinity) => {
+    const question=m.decision_card?.question;
+    const body = "[" + numberedAuthor(senderName(m),seqById.get(m.id)) + "] " + m.content_md +
+      (question && question!==m.content_md ? "\n[询问] "+question : "");
     const note = m.sender_kind === "agent" ? deliveries.get(m.id) : undefined;
-    if (!note || note.length+1 >= max) return body.slice(0,max);
-    return body.slice(0,max-note.length-1) + "\n" + note;
+    const noteBytes = note ? utf8Bytes(note) : 0;
+    if (!note || note.length+1 >= max || noteBytes+1 >= maxUtf8Bytes) return clip(body, max, maxUtf8Bytes);
+    return clip(body, max-note.length-1, maxUtf8Bytes-noteBytes-1) + "\n" + note;
   };
   let scoped = messages;
   if (rebuild) {
@@ -198,40 +245,93 @@ export function buildContext(messages: readonly Message[], agent: AgentId, curso
       }
     }
   }
-  const scanned = rebuild ? scoped : messages.filter(m => m.id > cursor);
+  // Preserve original room numbering. Later queued requests are reserved for
+  // their own turns unless their entire body fits in this turn. A cursor can
+  // have crossed a still-pending request (e.g. after a reply by another agent).
+  const scanned = (rebuild ? scoped : messages.filter(m => m.id > cursor || (queue && m.id===trigger)))
+    .filter(m=>!queue?.deferred.has(m.id));
   const upto = scanned.at(-1)?.id ?? null;
   const selected = scanned.filter(m =>
-    (m.sender_kind !== "system" || (rebuild && isCompactCheckpoint(m))) && (rebuild || m.sender_id !== agent));
+    (m.sender_kind !== "system" || m.intent==="decision" || (rebuild && isCompactCheckpoint(m))) && (rebuild || m.sender_id !== agent) &&
+    // The resumed thread already has these inputs. Do not advance its cursor
+    // past intervening messages or hide them from other agents / rebuilds.
+    (rebuild || m.id === trigger || m.steering?.agent_id !== agent));
   function manifest(ids: number[], body: string) {
-    const seqs = ids.map(num);
+    const omitted=selected.length-ids.length;
+    let through=upto;
+    if (queue?.candidates.size && trigger!==null && ids.includes(trigger)) {
+      const extra:number[]=[];
+      const byId = new Map(messages.map(m => [m.id,m]));
+      const hint="\n[本轮合并了同一人连续发来的请求，请结合上下文逐项回应，最新更正优先。]";
+      const hintBytes = utf8Bytes(hint);
+      let bodyBytes = Number.isFinite(byteBudget) ? utf8Bytes(body) : 0;
+      for (const id of queue.candidates.keys()) {
+        const m=byId.get(id);
+        if (!m || m.id!==id) break;
+        const entry=line(m);
+        const entryBytes = Number.isFinite(byteBudget) ? utf8Bytes(entry) : 0;
+        if (body.length+entry.length+1+hint.length>budget) break;
+        if (bodyBytes+entryBytes+1+hintBytes>byteBudget) break;
+        body+="\n"+entry;
+        bodyBytes += entryBytes + 1;
+        extra.push(id);
+        through=Math.max(through??0,id);
+      }
+      if (extra.length) {
+        body+=hint;
+        ids=[...ids,...extra].sort((a,b)=>a-b);
+      }
+    }
+    const seqs = ids.flatMap(id => seqById.get(id) ?? []);
     const range = seqs.length ? "#" + seqs[0] + "..#" + seqs.at(-1) : "无";
     const inputRange = "[上下文清单：本轮包含房间消息 " + range + "，共 " + ids.length +
-      " 条，省略 " + (selected.length - ids.length) + " 条]";
-    return { prompt: [inputRange, body].filter(Boolean).join("\n"), upto, inputRange };
+      " 条，省略 " + omitted + " 条，按界面编号，系统提示不占号" +
+      (ids.length > seqs.length ? "，含 " + (ids.length-seqs.length) + " 条系统提示" : "") + "]";
+    return { prompt: [inputRange, body].filter(Boolean).join("\n"), upto:through, inputRange, ids };
   }
   if (!rebuild) {
+    const task = trigger === null ? selected.at(-1) : selected.find(m => m.id === trigger);
+    const taskIdx = task ? selected.indexOf(task) : -1;
+    const taskFull = task ? line(task) : undefined;
+    const taskFullBytes = taskFull && Number.isFinite(byteBudget) ? utf8Bytes(taskFull) : 0;
     const parts: string[] = [];
     let size = 0;
+    let byteSize = 0;
     for (let i = selected.length - 1; i >= 0; i--) {
-      const entry = line(selected[i]);
+      const m = selected[i];
+      const isTask = m === task;
+      const entry = isTask ? taskFull! : line(m);
+      const entryBytes = Number.isFinite(byteBudget) ? (isTask ? taskFullBytes : utf8Bytes(entry)) : 0;
       const marker = i ? "（中间省略 " + i + " 条较早消息）\n" : "";
-      const available = budget - size - marker.length - (parts.length ? 1 : 0);
-      if (entry.length > available && parts.length) break;
-      parts.push(line(selected[i],available));
-      size += parts.at(-1)!.length + (parts.length > 1 ? 1 : 0);
-      if (entry.length > available) break;
+      const markerBytes = Number.isFinite(byteBudget) ? utf8Bytes(marker) : 0;
+      const sep = parts.length ? 1 : 0;
+      const reservedTaskBytes = Number.isFinite(byteBudget) && taskIdx !== -1 && i > taskIdx ? taskFullBytes + 1 : 0;
+      const available = budget - size - marker.length - sep;
+      const availableBytes = byteBudget - byteSize - markerBytes - sep - reservedTaskBytes;
+      if (isTask) {
+        parts.push(entry);
+        size += entry.length + (parts.length > 1 ? 1 : 0);
+        byteSize += entryBytes + (parts.length > 1 ? 1 : 0);
+        if (entry.length > available || entryBytes > availableBytes) break;
+        continue;
+      }
+      const exceeds = entry.length > available || entryBytes > availableBytes;
+      if (exceeds && parts.length) break;
+      const clipped = exceeds ? line(m, available, availableBytes) : entry;
+      parts.push(clipped);
+      size += clipped.length + (parts.length > 1 ? 1 : 0);
+      byteSize += (Number.isFinite(byteBudget) ? utf8Bytes(clipped) : 0) + (parts.length > 1 ? 1 : 0);
+      if (exceeds) break;
     }
     // A mandatory task can be older than the tail (e.g. serial roundtable) or exceed the history budget.
     // Preserve it verbatim while spending the history allowance on the remaining messages.
-    const task = trigger === null ? selected.at(-1) : selected.find(m => m.id === trigger);
-    if (task) {
-      const fromEnd = selected.length - 1 - selected.indexOf(task);
-      const full = line(task);
+    if (task && taskFull !== undefined) {
+      const fromEnd = selected.length - 1 - taskIdx;
       if (fromEnd >= parts.length) {
         const kept = selected.slice(selected.length - parts.length);
-        return manifest([task.id,...kept.map(m => m.id)],[full,...parts.reverse()].join("\n"));
+        return manifest([task.id,...kept.map(m => m.id)],[taskFull,...parts.reverse()].join("\n"));
       }
-      parts[fromEnd] = full;
+      parts[fromEnd] = taskFull;
     }
     const omitted = selected.length - parts.length;
     if (omitted) parts.push("（中间省略 " + omitted + " 条较早消息）");
@@ -239,20 +339,37 @@ export function buildContext(messages: readonly Message[], agent: AgentId, curso
   }
 
   // The triggering question can precede replies from earlier roundtable speakers.
-  // Preserve it in full and budget all other messages newest-first.
+  // Preserve it in full. Reserve room for the visible checkpoint before
+  // filling the remainder newest-first, even after a long gap between runs.
   const current = trigger ?? selected.at(-1)?.id;
+  const currentMsg = current !== undefined ? selected.find(m => m.id === current) : undefined;
+  const currentFull = currentMsg ? line(currentMsg) : undefined;
   const parts: { id: number; text: string }[] = [];
   let remaining = budget;
+  let remainingBytes = Number.isFinite(byteBudget)
+    ? Math.max(0, byteBudget - (currentFull ? utf8Bytes(currentFull) + 1 : 0))
+    : Infinity;
+  const first = selected[0];
+  const pinned = first && first.id !== current && isCompactCheckpoint(first) && budget > 0 && remainingBytes > 0
+    ? { id: first.id, text: line(first, budget, remainingBytes) } : undefined;
+  if (pinned) {
+    remaining -= pinned.text.length + 1;
+    if (Number.isFinite(remainingBytes)) remainingBytes -= utf8Bytes(pinned.text) + 1;
+  }
   for (let i = selected.length - 1; i >= 0; i--) {
     const message = selected[i];
+    if (message.id === pinned?.id) continue;
     if (message.id === current) {
-      parts.push({ id: message.id, text: line(message) });
-    } else if (remaining > 0) {
-      const text = line(message,remaining);
+      parts.push({ id: message.id, text: currentFull ?? line(message) });
+    } else if (remaining > 0 && remainingBytes > 0) {
+      const text = line(message, remaining, remainingBytes);
+      if (!text) break;
       parts.push({ id: message.id, text });
       remaining -= text.length + 1;
+      if (Number.isFinite(remainingBytes)) remainingBytes -= utf8Bytes(text) + 1;
     }
   }
+  if (pinned) parts.push(pinned);
   parts.reverse();
   return manifest(parts.map(p => p.id), parts.map(p => p.text).join("\n"));
 }

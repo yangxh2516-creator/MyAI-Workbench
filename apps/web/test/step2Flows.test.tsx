@@ -124,7 +124,7 @@ beforeEach(() => {
   });
   vi.spyOn(api, "listMessages").mockResolvedValue([]);
   vi.spyOn(api, "listBoard").mockResolvedValue([]);
-  vi.spyOn(api, "listRuns").mockResolvedValue([]);
+  vi.spyOn(api, "listRuns").mockResolvedValue({ runs: [], total: 0, has_more: false });
   vi.spyOn(api, "usageSummary").mockResolvedValue({ global: [], work: null });
   vi.spyOn(api, "getPersona").mockResolvedValue({ enabled: false, persona: "", chattiness: "balanced" });
   vi.spyOn(api, "listMemories").mockResolvedValue([]);
@@ -135,6 +135,23 @@ afterEach(async () => {
   host.remove();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it("offers Codex login instead of ready and reloads quotas after login", async () => {
+  const health = await api.health();
+  health.agents[0]!.auth_status = "logged_out";
+  vi.mocked(api.health).mockResolvedValueOnce(health);
+  const login = vi.spyOn(api, "launchLogin").mockResolvedValue({ opened: true });
+  const quotas = vi.spyOn(api, "agentQuotas").mockResolvedValue({ agents: [] });
+  await act(async () => root.render(<App />));
+  const buttons = () => Array.from(host.querySelectorAll<HTMLButtonElement>("aside button"));
+  expect(buttons().find(b => b.textContent?.includes("Codex"))?.textContent).toContain(zhCN.authLoggedOut);
+  await act(async () => buttons().find(b => b.textContent === zhCN.codexLoginHint)!.click());
+  expect(login).toHaveBeenCalledWith("codex", "login");
+  vi.mocked(api.health).mockResolvedValue({ agents: [{ ...health.agents[0]!, auth_status: "ok" }] });
+  await act(async () => buttons().find(b => b.title === zhCN.refresh)!.click());
+  expect(host.textContent).not.toContain(zhCN.codexLoginHint);
+  expect(quotas).toHaveBeenCalledWith({ force: true, agent_id: "codex" });
 });
 
 it("blocks model editing while loading, preserves existing models after load, and clears defaultModel when removing it", async () => {
@@ -275,15 +292,15 @@ it("supports resizing sidebar and blackboard within min/max bounds and toggling 
 
   const sidebarHandle = host.querySelector<HTMLDivElement>('[data-resize-handle="sidebar"]')!;
   const sidebarAside = host.querySelector<HTMLElement>("aside")!;
-  expect(sidebarAside.style.width).toBe("248px");
+  expect(sidebarAside.style.width).toBe("304px");
   await act(async () => {
     sidebarHandle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
   });
-  expect(sidebarAside.style.width).toBe("264px");
+  expect(sidebarAside.style.width).toBe("320px");
   await act(async () => {
     sidebarHandle.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
   });
-  expect(sidebarAside.style.width).toBe("248px");
+  expect(sidebarAside.style.width).toBe("304px");
 
   // Default roundtable dispatch is parallel; clicking toggles to serial and back to parallel
   const toggleBtn = host.querySelector<HTMLButtonElement>('[data-dispatch-mode]')!;
@@ -352,6 +369,10 @@ it("focuses sidebar settings on one engine and reflects its workspace opt-out",a
   const update = vi.spyOn(api,"updateAgent").mockResolvedValue({...remote,allow_workspace_files:false,capabilities:{...remote.capabilities,canAccessLocalFiles:false}});
   await act(async () => root.render(<App />));
   const sidebar = host.querySelector("aside")!;
+  const summary = sidebar.querySelector<HTMLButtonElement>(".rail-summary")!;
+  expect(summary.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => summary.click());
+  expect(summary.getAttribute("aria-expanded")).toBe("true");
   expect(sidebar.textContent).not.toContain(zhCN.nonStrictReadonlyBadge);
   expect(sidebar.textContent).not.toContain(zhCN.chatOnlyBadge);
   const engine = Array.from(sidebar.querySelectorAll("button")).find(b => b.textContent?.includes("Remote"))!;
@@ -364,4 +385,31 @@ it("focuses sidebar settings on one engine and reflects its workspace opt-out",a
   expect(sidebar.textContent).toContain(zhCN.chatOnlyBadge);
   await act(async () => Array.from(host.querySelectorAll("button")).find(b => b.textContent === zhCN.openGlobalSettings)!.click());
   expect(host.querySelector("nav")?.textContent).toContain(zhCN.skillsTab);
+});
+
+it("searches projects and work names without overwriting folded groups or reordering results", async () => {
+  const first = { ...chatWork, root_path:"/lab/AgentLab", title:"桌面界面" };
+  vi.mocked(api.listWorks).mockResolvedValue([first, {...first,id:"two",title:"手机协作"},
+    {...first, id:"three",root_path:"/lab/DSH",title:"实验报告"}]);
+  await act(async () => root.render(<App />));
+  const sidebar = host.querySelector("aside")!;
+  const names = () => [...sidebar.querySelectorAll(".rail-name")].map(el=>el.textContent);
+  const fold = sidebar.querySelector<HTMLButtonElement>('[data-work-group="/lab/AgentLab"] .rail-project button')!;
+  const input = sidebar.querySelector<HTMLInputElement>('input[type=search]')!;
+  await act(async()=>fold.click());
+  expect(names()).toEqual(["实验报告"]);
+  await act(async()=>setInputValue(input,"agentlab"));
+  expect(names()).toEqual(["桌面界面","手机协作"]);
+  expect(sidebar.querySelector("[data-work-item]")?.getAttribute("draggable")).toBe("false");
+  await act(async()=>setInputValue(input,"手机"));
+  expect(names()).toEqual(["手机协作"]);
+  await act(async()=>setInputValue(input,"找不到"));
+  expect(sidebar.querySelector('[role=status]')?.textContent).toContain("没有匹配");
+  await act(async()=>input.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape",bubbles:true})));
+  expect(names()).toEqual(["实验报告"]);
+  const toggle = sidebar.querySelector<HTMLButtonElement>('.rail-heading button')!;
+  await act(async()=>toggle.click());
+  expect(names()).toEqual([]);
+  await act(async()=>toggle.click());
+  expect(names()).toEqual(["桌面界面","手机协作","实验报告"]);
 });

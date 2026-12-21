@@ -253,6 +253,7 @@ rl.on("line", (line) => {
       expect(firstPid).toBeTruthy();
 
       const second = await collect("r2", "again", session);
+      if(session)expect(second).toContainEqual({kind:"session_ref",ref:session});
       const secondText = second.find((e) => e.kind === "text_delta");
       const secondPid = secondText && "text" in secondText ? /pid=(\d+)/.exec(secondText.text)?.[1] : null;
       expect(secondPid).toBeTruthy();

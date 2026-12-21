@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Store } from "../src/db/store.ts";
-import { zhCN } from "@myai/shared/i18n/zh-CN";
 import { MockDriver } from "../src/drivers/mock.ts";
 import { LocalClaudeDriver } from "../src/drivers/claude.ts";
 import { GeminiDriver } from "../src/drivers/gemini.ts";
@@ -9,9 +8,9 @@ import { Runner } from "../src/orchestrator/runner.ts";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { saveAttachment } from "../src/attachments.ts";
-import { buildContext } from "../src/orchestrator/context.ts";
-import type { Message } from "@myai/shared/contracts";
+import { extractAttachmentIds, readAttachment, saveAttachment } from "../src/attachments.ts";
+import { buildContext, buildCrossRoomNotesWithMeta } from "../src/orchestrator/context.ts";
+import {aiCheckRequest,planAllowsNext,type Message} from "@myai/shared/contracts";
 
 let db: Store;
 let a: MockDriver;
@@ -32,6 +31,119 @@ beforeEach(() => {
   runner = new Runner(db, { codex: { adapter: b, label: "B", scratchDir: "F:/data/works" }, claude: { adapter: a, label: "A", scratchDir: "F:/data/works" } });
 });
 afterEach(() => db.close());
+
+it("delivers generated PNGs on the original reply without logging bytes or sharing across works", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "myai-generated-"));
+  try {
+    runner.setAttachmentDir(dir);
+    const png = Buffer.from([137,80,78,71,13,10,26,10,1,2,3,4]).toString("base64");
+    const image = {kind:"generated_image", data:png} as const;
+    b.enqueue(ref("thread"), image, image, image, delta("三张图"));
+    const r = await runner.dispatch({...second, trigger_msg_id:send("codex","生成图片").id}).done;
+    expect(b.calls[0]?.collectGeneratedImages).toBe(true);
+    expect(r.message?.room).toBe("codex");
+    expect(r.message?.content_md).toMatch(/^三张图\n\n!\[生成图片 1\]/);
+    const ids = extractAttachmentIds(r.message!.content_md);
+    expect(ids).toHaveLength(3);
+    for (const id of ids) {
+      expect(readAttachment(dir,"w",id)?.dataUrl).toBe("data:image/png;base64,"+png);
+      expect(readAttachment(dir,"other",id)).toBeNull();
+    }
+    expect(JSON.stringify(db.listRunEvents(r.run.id))).not.toContain(png);
+    b.enqueue({...delta("正在生成"),phase:"commentary"}, image);
+    const only = await runner.dispatch(second).done;
+    expect(only.run.status).toBe("completed");
+    expect(extractAttachmentIds(only.message!.content_md)).toHaveLength(1);
+    b.enqueue({...image,data:"bad"}, delta("保留文字"));
+    expect((await runner.dispatch(second).done).message?.content_md).toMatch(/保留文字[\s\S]*未能显示/);
+    b.enqueue(image, {kind:"permission_denied",text:"denied"}, delta("未获允许"));
+    expect(extractAttachmentIds((await runner.dispatch(second).done).message!.content_md)).toEqual([]);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+describe("queued roundtable messages",()=>{
+  const queue=(text:string,options:Parameters<Runner["roundtable"]>[1]={},targets=["codex"])=>
+    runner.roundtable(send("main",text),options,targets).tickets[0]!;
+
+  it("merges four waiting requests with local images into one actual reply, even on a fresh thread",async()=>{
+    const dir=mkdtempSync(join(tmpdir(),"myai-queue-"));
+    try {
+      runner.setAttachmentDir(dir);
+      const ids=Array.from({length:4},(_,i)=>saveAttachment(dir,"w",{name:"image"+i+".png",mime:"image/png",
+        data_base64:Buffer.from([137,80,78,71,13,10,26,10,1,2,3,4]).toString("base64")}).id);
+      b.enqueue(ref("assistant"),delta("四条均已处理"));
+      const jobs=ids.map((id,i)=>queue("问题 "+i+"\n![样例](myai-attachment://"+id+")"));
+      const results=await Promise.all(jobs.map(j=>j.done));
+      expect(b.calls).toHaveLength(1);
+      for (const id of ids) expect(b.calls[0]!.prompt).toContain(id);
+      expect(results.map(r=>r.run.status)).toEqual(["completed","merged","merged","merged"]);
+      expect(db.runInputs("w",jobs[0]!.id)?.room_ids).toEqual(results.map(r=>r.run.trigger_msg_id));
+      expect(db.listMessages("w","main").filter(m=>m.sender_kind==="agent")).toHaveLength(1);
+      expect(db.usageSummary("w")[0]?.runs).toBe(1);
+      b.enqueue(ref("assistant"),delta("新的答复"));
+      await queue("独立新消息").done;
+      expect(b.calls[1]!.prompt).toContain("独立新消息");
+      expect(b.calls[1]!.prompt).not.toContain("问题 3");
+    } finally {rmSync(dir,{recursive:true,force:true});}
+  });
+
+  it("only bundles messages waiting before the prompt is frozen",async()=>{
+    b.enqueue(ref("warm"),delta("working"),"wait_for_stop");
+    const live=queue("first");
+    await vi.waitFor(()=>expect(b.activeTurns).toBe(1));
+    b.enqueue(ref("warm"),delta("四项答复"));
+    const backlog=[1,2,3,4].map(i=>queue("part-"+i));
+    await runner.stopTurn(live.id);
+    await live.done;
+    await Promise.all(backlog.map(t=>t.done));
+    expect(b.calls).toHaveLength(2);
+    expect(b.calls[0]?.prompt).not.toContain("part-");
+    expect(b.calls[1]?.prompt.match(/part-\d/g)).toEqual(["part-1","part-2","part-3","part-4"]);
+  });
+
+  it.each(["failed","question","denied","empty"])("does not drop a queued trigger after %s",async(reason)=>{
+    if(reason==="failed") b.enqueue(ref("warm"),new Error("failure"));
+    if(reason==="question") b.enqueue(ref("warm"),delta("请决定"+block('{"choices":[{"id":"a","label":"继续"},{"id":"b","label":"暂停"}]}')));
+    if(reason==="denied") b.enqueue(ref("warm"),{kind:"permission_denied",text:"denied"},delta("不能处理"));
+    if(reason==="empty") b.enqueue(ref("warm"));
+    b.enqueue(ref("warm"),delta("后续答复"));
+    const first=queue("initial"),next=queue("must-keep");
+    await first.done;
+    const second=await next.done;
+    expect(second.run.status).toBe("completed");
+    expect(b.calls[1]?.prompt).toContain("must-keep");
+    expect(db.runInputs("w",next.id)?.room_ids).toContain(second.run.trigger_msg_id);
+  });
+
+  it("keeps separate recipients, modes, access policies and effort settings",async()=>{
+    db.updateWork("w",{write_policy:"workspace_write"});
+    for(let i=0;i<5;i++) b.enqueue(ref("warm"),delta("ok"));
+    a.enqueue(delta("ok too"));
+    const jobs=[queue("read-1"),queue("other",{},["claude"]),queue("read-2"),
+      queue("write",{access_mode:"write"}),queue("high",{effort_level:"high"}),
+      queue("private-notes-disabled",{effort_level:"high",includeCrossRoomNotes:false})];
+    await Promise.all(jobs.map(j=>j.done));
+    expect(b.calls).toHaveLength(5);
+    expect(a.calls).toHaveLength(1);
+    expect(b.calls[0]!.prompt).not.toMatch(/read-2|other|private-notes-disabled/);
+    expect(b.calls[2]!.accessMode).toBe("write");
+    expect(b.calls[3]!.prompt).not.toContain("private-notes-disabled");
+    for (const job of jobs) expect(db.runInputs("w",job.id)?.room_ids).toContain(db.getRun(job.id)!.trigger_msg_id);
+  });
+
+  it("never treats a clipped message as delivered or runs a cancelled ticket",async()=>{
+    b.enqueue(ref("warm"),delta("first"));
+    b.enqueue(ref("warm"),delta("second"));
+    const first=queue("a".repeat(59000)),long=queue("start-"+"b".repeat(58000)+"-end");
+    const cancelled=queue("should-not-be-sent");
+    await runner.stopTurn(cancelled.id);
+    const results=await Promise.all([first.done,long.done,cancelled.done]);
+    expect(results.map(r=>r.run.status)).toEqual(["completed","completed","stopped"]);
+    expect(b.calls[0]!.prompt).not.toContain("start-");
+    expect(b.calls[1]!.prompt).toContain("-end");
+    expect(b.calls.some(c=>c.prompt.includes("should-not-be-sent"))).toBe(false);
+  });
+});
 
 it.each(["session", "write", "roundtable"])("serializes competing runs by %s and supports cancellation", async kind => {
   const main = kind === "roundtable";
@@ -205,9 +317,15 @@ it("resumes incrementally, then rebuilds on invalid ref using the frozen same-ro
   a.enqueue(ref("old"), delta("自己的答案"));
   await runner.dispatch({ ...first, includeCrossRoomNotes: false }).done;
   const trigger = send("claude", "第二轮");
+  const errorNotices: string[] = [];
+  const unsub = runner.subscribe(e => {
+    if (e.type === "run_notice" && e.kind === "error") errorNotices.push(e.text);
+  });
   a.enqueue("invalid_session");
   a.enqueue(ref("new"), delta("重建成功"));
   const r = await runner.dispatch({ ...first, trigger_msg_id: trigger.id, includeCrossRoomNotes: false }).done;
+  unsub();
+  expect(errorNotices).toEqual([]);
   expect(a.calls[1]).toMatchObject({ sessionRef: "old" });
   expect(a.calls[1].prompt).not.toContain("自己的答案");
   expect(a.calls[2].sessionRef).toBeNull();
@@ -268,9 +386,25 @@ it("replays a room-scoped permission notice after a successful turn without disc
   expect(run.status).toBe("completed");
   const missed = db.listMessages("w", "claude", beforeDisconnect.id);
   expect(missed.map(m => m.sender_kind)).toEqual(["system", "agent"]);
-  expect(missed[0]).toMatchObject({ run_id: run.id, content_md: "A · " + zhCN.permissionDeniedNotice });
+  expect(missed[0]).toMatchObject({ run_id: run.id, content_md: expect.stringContaining("A · 权限受限") });
+  expect(missed[0].content_md).toContain("本轮无法直接重试");
   expect(missed[0].content_md).not.toContain("/private");
   expect(db.listMessages("w", "main")).toHaveLength(0);
+});
+
+it.each([true, false])("describes full-access blocks without exposing commands or asking for elevation again (once=%s)", async once => {
+  db.updateWork("w", {write_policy: once ? "read_only" : "full_access"});
+  const trigger = send("claude", "检查权限");
+  const notices: string[] = [];
+  runner.subscribe(e => { if (e.type === "run_notice") notices.push(e.text); });
+  a.enqueue({kind:"permission_denied",operation:"command",text:"/secret/path"}, delta("完成其他部分"));
+  const {message} = await runner.dispatch({...first, trigger_msg_id:trigger.id, access_mode:"write", oneShotFullAccess:once}).done;
+  expect(notices).toEqual([expect.stringContaining("暂时无需操作")]);
+  const notice = db.listMessages("w","claude",trigger.id)[0]!.content_md;
+  expect(notice).toContain("执行命令");
+  expect(notice).toContain("无需再授权");
+  expect(notice + notices.join("")).not.toContain("secret");
+  expect(message?.choices_json).toBeNull();
 });
 
 it("executes independent reads while a sibling read is still suspended", async () => {
@@ -326,6 +460,39 @@ it("sets usage_limit without advancing the cursor", async () => {
   const result = await runner.dispatch(first).done;
   expect(result.run).toMatchObject({ status: "usage_limit", usage_json: '{"resetAt":"tomorrow"}' });
   expect(db.getSession(first)).toBeUndefined();
+});
+
+it("relays to a renamed Gemini once, preserving work and participation checks", async () => {
+  const g = new MockDriver({allowAutoParticipate:false});
+  runner.setProvider("gemini", {adapter:g, label:"Gemini", scratchDir:"F:/scratch"});
+  runner.configureParticipation("gemini", "哈基咪", true, ["旧称阿绿"], "gemini");
+  b.enqueue(delta("@antigravity 请独立复审，@哈基咪 @Gemini @旧称阿绿"));
+  g.enqueue(delta("检查完毕"));
+  const turns = await runner.routeMessage(send("main", "@codex 开始"));
+  expect(turns.map(t => t.run.agent_id)).toEqual(["codex", "gemini"]);
+  expect(turns[0].message?.mentions_json).toBe('["gemini"]');
+  expect(turns[0].run.envelope_snapshot).toContain("哈基咪 \x60@gemini\x60");
+  expect(turns[0].run.envelope_snapshot).not.toContain("旧称阿绿");
+  expect(db.listMessages("w","main").filter(m => m.sender_kind === "system")).toEqual([]);
+  runner.configureParticipation("gemini", "哈基咪", false);
+  b.enqueue(delta("@哈基咪 请复核"));
+  expect((await runner.routeMessage(send("main", "@codex 再试"))).map(t => t.run.agent_id)).toEqual(["codex"]);
+  expect(db.listMessages("w","main").at(-1)?.content_md).toContain("仅允许手动点名");
+  g.enqueue(delta("已收到"));
+  expect((await runner.routeMessage(send("main", "@旧称阿绿 复核"))).map(t => t.run.agent_id)).toEqual(["gemini"]);
+  db.updateWork("w", {members:["codex", "claude"]});
+  expect(await runner.routeMessage(send("main", "@agy 复核"))).toEqual([]);
+  expect(db.listMessages("w","main").at(-1)?.content_md).toContain("未加入当前工作");
+});
+
+it("does not fall back to a chat broadcast or the first owner of a duplicate nickname", async () => {
+  db.updateWork("w", {work_mode:"chat", members:["codex","claude"]});
+  runner.configureParticipation("codex","小助手",true);
+  runner.configureParticipation("claude","小助手",true);
+  expect(await runner.routeMessage(send("main","@小助手 复审"))).toEqual([]);
+  expect(db.listMessages("w","main").at(-1)?.content_md).toContain("固定 ID");
+  expect(runner.mentions("w","@codex")).toEqual(["codex"]);
+  expect(runner.mentionAliases("claude")).toEqual([]);
 });
 
 it("deduplicates pending mentions and records the actual relay trigger; ignores code and reports missing agents", async () => {
@@ -403,6 +570,31 @@ it.each(["root", "cwd"])("discards buffered refs after a concurrent %s change", 
   expect(db.getSession(first)?.provider_session_ref).toBe(change === "root" ? undefined : "replacement");
 });
 
+it("keeps transcript numbers through checkpoints, skipped notices, queued inputs and cross-room notes", () => {
+  const first = send("main","开始");
+  const system = (content_md:string) => db.addMessage({work_id:"w",room:"main",sender_id:"system",sender_kind:"system",content_md});
+  system("通知");
+  const checkpoint=system("[上下文压缩检查点] 交接");
+  send("codex","另一个房间");
+  const current=send("main","继续");
+  const extra=send("main","补充问题");
+  const history=db.listMessages("w","main");
+  const result=buildContext(history,"codex",0,true,current.id,undefined,undefined,undefined,
+    {deferred:new Set([extra.id]),candidates:new Map([[extra.id,"补充问题"]])});
+  expect(result.prompt).toContain("[system] [上下文压缩检查点]");
+  expect(result.prompt).not.toContain("[system #");
+  expect(result.prompt).toContain("[human #2] 继续");
+  expect(result.prompt).toContain("[human #3] 补充问题");
+  expect(result.inputRange).toContain("#2..#3");
+  expect(result.ids).toEqual([checkpoint.id,current.id,extra.id]);
+  expect(result.upto).toBe(extra.id);
+  const notes=buildCrossRoomNotesWithMeta(history,"main_to_solo",5000,[first.id,checkpoint.id,current.id]);
+  expect(notes.text).toContain("[圆桌 #2 · human] 继续");
+  expect(notes.text).not.toContain("#3");
+  const filtered=buildContext([extra],"codex",0,false,extra.id,undefined,undefined,undefined,undefined,db.transcriptNumbers("w","main"));
+  expect(filtered.prompt).toContain("[human #3] 补充问题");
+});
+
 it("drops the failed attempt's candidate on retry and excludes system notices even during rebuild", async () => {
   db.saveSession(first, { cwd: "F:\\data\\works\\w\\room-claude", provider_session_ref: "expired" });
   a.enqueue(ref("discard"), "invalid_session");
@@ -448,6 +640,7 @@ it("filters human and relay mentions and limits broadcasts to the work", async (
 it("bounds incremental history including the omission marker", () => {
   const rows = Array.from({length: 5}, (_, i) => send("main", String(i).repeat(40000)));
   const context = buildContext(rows,"codex",0,false,null);
+  expect(context.ids).toEqual(rows.slice(-2).map(m=>m.id));
   expect(context.prompt.length).toBeLessThanOrEqual(96000);
   expect(context.prompt).toMatch(/\n（中间省略 3 条较早消息）/);
   expect(context.prompt.endsWith("4".repeat(40000))).toBe(true);
@@ -603,7 +796,7 @@ it("keeps a private canary out of another blind recipient's final input", async 
   expect(a.calls[0].prompt).not.toContain(secret);
   expect(buildContext(db.listMessages("w","codex"),"codex",0,true,null).prompt).not.toContain(secret);
   expect(systemPrompt + "\n" + prompt).not.toContain(secret);
-  expect(result.run.input_msg_range).toBe("#" + result.run.trigger_msg_id);
+  expect(result.run.input_msg_range).toBe("#1"); // the first message in this room, not the database ID
   expect(prompt).toBe(a.calls[0].prompt);
   expect(result.run).toMatchObject({actual_model_id:"resolved-B", model_slug:"alias",
     prompt_sha256:createHash("sha256").update(systemPrompt + "\n" + prompt).digest("hex")});
@@ -796,6 +989,18 @@ it("turns valid solo ask_peer actions into human-approved choices and ignores se
   }))));
   const r3 = await runner.dispatch({ work_id: "w", room: "claude", agent_id: "claude", trigger_msg_id: m3.id }).done;
   expect(JSON.parse(r3.message?.choices_json ?? "[]")).toEqual([{ id: "normal_ok", label: "正常选项" }]);
+
+  // Roundtable ask_peer targeting own solo room (even with leading @) MUST generate a solo dispatch card
+  const m4 = send("main", "@claude 去你单间跑一下重计算");
+  a.enqueue(delta("已整理任务参数" + block(JSON.stringify({
+    ask_peer: { target: "@claude", reason: "重计算转自己单间", question: "在原工程执行稳压验证" },
+  }))));
+  const r4 = await runner.dispatch({ work_id: "w", room: "main", agent_id: "claude", trigger_msg_id: m4.id }).done;
+  expect(r4.message?.content_md).toContain("定向求助申请 → @A");
+  expect(JSON.parse(r4.message?.choices_json ?? "[]").map((c: { id: string }) => c.id)).toEqual([
+    "ask_peer_approve_solo:claude",
+    "ask_peer_reject",
+  ]);
 });
 
 it("emits deduplicated permission confirmation choices for both empty and partial replies", async () => {
@@ -833,6 +1038,7 @@ it("emits deduplicated permission confirmation choices for both empty and partia
   );
   const r2 = await runner.dispatch({ work_id: "w", room: "claude", agent_id: "claude", trigger_msg_id: m2.id }).done;
   expect(r2.message?.content_md).toBe("我已经完成了第一阶段分析，接下来需要执行命令。");
+  expect(db.listMessages("w","claude",m2.id)[0]!.content_md).toContain("保持当前权限");
   const r2Choices = JSON.parse(r2.message?.choices_json ?? "[]");
   expect(r2Choices.map((c: { id: string; label: string }) => [c.id, c.label])).toEqual([
     [`perm_retry_once:${m2.id}`, "本次临时放行并继续"],
@@ -1078,4 +1284,549 @@ it("scopes global allowWriteBash to Claude while keeping Antigravity full_access
   expect(claudeWsArgs[claudeWsArgs.indexOf("--allowedTools") + 1]).toBe("WebSearch,WebFetch");
   expect(claudeWsArgs[claudeWsArgs.indexOf("--tools") + 1]).not.toContain("Bash");
   expect(realAgy.invocation(b.calls.at(-1)!).args).toContain("--sandbox");
+});
+
+it("checks Codex effort against the resolved work model for solo and roundtable turns", async () => {
+  const adapter = new MockDriver({supportedEfforts:["max","ultra","persistent"]});
+  const app = new Runner(db,{codex:{adapter,label:"Codex",scratchDir:"F:/data/works",
+    defaultModel:()=>"astra",defaultEffort:()=>"persistent",
+    modelEfforts:model=>model==="astra"?["max","future-v2","persistent"]:["max","future-v2"]}});
+  db.updateWork("w",{agent_overrides:{codex:{model:"sol"}}});
+  await app.dispatch(second).done;
+  expect(adapter.calls.at(-1)?.effort).toBeNull();
+  expect(()=>app.dispatch({...second,effort_level:"persistent"})).toThrow(/不支持/);
+  db.updateWork("w",{agent_overrides:{codex:{model:"sol",effort:"future-v2"}}});
+  await app.dispatch({...second,room:"main"}).done;
+  expect(adapter.calls.at(-1)).toMatchObject({model:"sol",effort:"future-v2"});
+  db.updateWork("w",{agent_overrides:{}});
+  await app.dispatch(second).done;
+  expect(adapter.calls.at(-1)).toMatchObject({model:"astra",effort:"persistent"});
+});
+
+it("does not queue private chat behind a plan draft or leak interrupted draft deltas",async()=>{
+  a.enqueue(delta("draft-only"),"wait_for_stop");
+  const job=runner.dispatch({...first,planScope:"recent",planPrompt:"draft",includeCrossRoomNotes:true,access_mode:"read"});
+  await vi.waitFor(()=>expect(db.getRun(job.id)?.status).toBe("running"));
+  try {
+    const user=send(first.room,"normal chat");
+    a.enqueue(delta("ordinary answer"));
+    const chat=runner.dispatch({...first,trigger_msg_id:user.id});
+    await vi.waitFor(()=>expect(db.getRun(chat.id)?.status).toBe("completed"));
+    expect(db.listMessages("w",first.room).map(m=>m.content_md)).toEqual(["normal chat","ordinary answer"]);
+    expect(a.calls[1]?.prompt).not.toContain("draft-only");
+  } finally {
+    await runner.stopTurn(job.id);
+    expect((await job.done).run.status).toBe("stopped");
+  }
+  expect(db.draftResult("w",job.id).content).toBeNull();
+});
+
+it("streams progress without showing a partial question payload or relaying its choices",async()=>{
+  const streamed:string[]=[];
+  runner.subscribe(e=>{if(e.type==="text_delta") streamed.push(e.text);});
+  const action={question:{mode:"required",question:"继续吗？"},choices:[{id:"a",label:"@codex 继续"}]};
+  a.enqueue(delta("整理完成。\n``"),delta("`myai-act"),delta("ion\n"+JSON.stringify(action)+"\n```"));
+  const results=await runner.roundtable(send("main","@claude 请检查")).done;
+  expect(streamed.join("").trim()).toBe("整理完成。");
+  expect(results[0]?.message?.decision_card?.mode).toBe("required");
+  expect(b.calls).toHaveLength(0);
+});
+
+it("keeps engine context activity separate from the public reply and clears it after stop",async()=>{
+  const states:boolean[]=[];
+  runner.subscribe(event=>{if(event.type==="context_compaction")states.push(event.active);});
+  a.enqueue({kind:"context_compaction",active:true},{kind:"context_compaction",active:false},delta("answer"));
+  const result=await runner.dispatch(first).done;
+  expect(result.message?.content_md).toBe("answer");
+  expect(states).toEqual([true,false]);
+  a.enqueue({kind:"context_compaction",active:true},"wait_for_stop");
+  const pending=runner.dispatch(first);
+  await vi.waitFor(()=>expect(runner.liveDisplay(db.getRun(pending.id)!)?.compacting).toBe(true));
+  await runner.stopTurn(pending.id);
+  await pending.done;
+  expect(runner.liveDisplay(db.getRun(pending.id)!)).toBeUndefined();
+});
+
+it("persists public progress apart from replies, actions and later prompts",async()=>{
+  const progress:string[]=[],stream:string[]=[];
+  runner.subscribe(e=>{
+    if(e.type==="run_progress") progress.push(e.text);
+    if(e.type==="text_delta") stream.push(e.text);
+  });
+  a.enqueue({...delta("正在核对 @codex"),phase:"commentary"},delta("\n\`\`\`myai-action\n{}\n\`\`\`"),
+    {kind:"message_break",phase:"commentary"},
+    {kind:"reasoning",text:"secret reasoning"},
+    {kind:"tool_call",text:"secret command"},
+    delta("核对完成"),{kind:"message_break",phase:"commentary"},
+    delta("第一段\n\n正式结论"),{kind:"message_break",phase:"final_answer"});
+  const {message}=await runner.dispatch(first).done;
+  expect(progress).toEqual(["正在核对 @codex","核对完成"]);
+  expect(stream.join("")).not.toContain("正在核对");
+  expect(message?.work_progress).toEqual(progress);
+  expect(message?.content_md).toBe("第一段\n\n正式结论");
+  expect(message?.mentions_json).toBe("[]");
+  expect(db.listMessages("w","claude").at(-1)?.work_progress).toEqual(progress);
+  a.enqueue(delta("收到"));
+  await runner.dispatch(first).done;
+  expect(a.calls.at(-1)?.prompt).not.toContain("正在核对");
+});
+it("folds legacy Codex progress only with tool evidence and a later response",async()=>{
+  const split={kind:"message_break",phase:"codex_unspecified"} as const;
+  a.enqueue(delta("检查中"),split,{kind:"tool_call",text:"{}"},delta("结果"),split);
+  const message=(await runner.dispatch(first).done).message;
+  expect(message).toMatchObject({content_md:"结果",work_progress:["检查中"]});
+  a.enqueue(delta("段一"),split,delta("段二"),split);
+  expect((await runner.dispatch(first).done).message?.content_md).toBe("段一\n\n段二");
+  a.enqueue(delta("仍在准备"),{kind:"message_break",phase:"commentary"});
+  expect((await runner.dispatch(first).done).run.status).toBe("failed");
+});
+
+describe("ordinary chat deliveries",()=>{
+  const title="手机桥安装",criteria="检查本地连通性";
+  const text="已安装手机桥，回环测试通过。";
+  const item={step:1,title,delivery:"已安装手机桥",verification:"回环测试通过"};
+  const define={kind:"define" as const,goal:"仅保留在任务树的目标",steps:[
+    {id:"s1",title,criteria,depends_on:[]},
+    {id:"s2",title:"需要真实收件",criteria:"实际到账",depends_on:["s1"]},
+    {id:"s3",title:"修复界面边距",criteria:"窄屏可用",depends_on:[]},
+  ]};
+  const policy=(mode:"visible"|"ready"|"off")=>{
+    const p=db.taskPlan("w");
+    return db.setChatChecks({work_id:"w",mode,revision:p.revision,previous:p.chat_checks_id??null});
+  };
+  beforeEach(()=>{db.updateTaskPlan({work_id:"w",revision:0,request_id:"init",action:define});});
+  async function deliver(request:string,items=[item],body=text,room="main") {
+    const trigger=send(room,request);
+    a.enqueue(delta(body+block(JSON.stringify({plan_delivery:items}))));
+    return runner.dispatch({...first,room,trigger_msg_id:trigger.id}).done;
+  }
+  it.each(["main","claude"])("records the first check silently from a visible step in %s",async room=>{
+    const run=await deliver("请做"+title+"并"+criteria,[item],text,room);
+    const plan=db.taskPlan("w");
+    expect(a.calls[0]?.prompt).toContain("plan_delivery");
+    expect(a.calls[0]?.prompt).not.toContain("修复界面边距");
+    expect(a.calls[0]?.prompt).not.toContain(define.goal);
+    expect(plan.steps[0]).toMatchObject({verdict:"open",ai_done:{run_id:run.run.id,
+      wait_for_review:true,note:"已安装手机桥\n回环测试通过"}});
+    expect(planAllowsNext(plan.steps[0]!)).toBe(false);
+    expect(plan.steps[1]?.ai_done).toBeUndefined();
+    expect(db.listMessages("w",room).map(m=>m.sender_kind)).toEqual(["human","agent"]);
+    expect(run.message?.content_md).toBe(text);
+    expect(plan.proposals).toBeUndefined();
+  });
+  function verify(step_id:string) {
+    return db.updateTaskPlan({work_id:"w",revision:db.taskPlan("w").revision,request_id:"verify-"+step_id,
+      action:{kind:"manual_complete",step_id,note:"人工已核验 "+step_id}});
+  }
+  it.each(["main","claude"])("backfills a human-verified step in %s without changing downstream verification",async room=>{
+    verify("s1");
+    const before=verify("s2");
+    policy("ready");
+    const result=await deliver("那你回答完为什么不打勾",[item],text,room);
+    const plan=db.taskPlan("w");
+    expect(a.calls[0]?.prompt).toContain('"human_verified":true');
+    expect(plan.steps[0]).toMatchObject({verdict:"accepted",note:"人工已核验 s1",
+      ai_done:{run_id:result.run.id,note:"已安装手机桥\n回环测试通过",wait_for_review:true}});
+    expect(planAllowsNext(plan.steps[0]!)).toBe(true);
+    expect(plan.steps.slice(1)).toEqual(before.steps.slice(1));
+    expect(plan.history.slice(before.revision).map(e=>e.action.kind)).toEqual(["ai_complete"]);
+    expect(plan.proposals).toBeUndefined();
+    await deliver("重新检查已有交付",[item],text,room);
+    expect(a.calls.at(-1)?.prompt).not.toContain('"step":1,');
+    expect(db.taskPlan("w").revision).toBe(plan.revision);
+  });
+  it("respects an explicit opt-out even alongside a question about missing checks",async()=>{
+    const before=verify("s1");
+    policy("ready");
+    for(const request of ["为什么不打勾？只回答","怎么还不打勾？先别打勾","为什么不打勾，暂缓补勾","第 1 步不要打勾"]){
+      await deliver(request);
+      expect(a.calls.at(-1)?.prompt).not.toContain("plan_delivery");
+    }
+    expect(db.taskPlan("w").revision).toBe(before.revision);
+  });
+  it("requires new evidence and respects chat scope when a person verified first",async()=>{
+    const before=verify("s1");
+    await deliver("继续");
+    expect(a.calls[0]?.prompt).not.toContain(title);
+    policy("off");
+    await deliver(title+criteria);
+    expect(a.calls.at(-1)?.prompt).not.toContain("plan_delivery");
+    policy("visible");
+    await deliver(title+criteria,[{...item,verification:"尚未验证"}],"已安装手机桥，尚未验证。");
+    expect(a.calls.at(-1)?.prompt).toContain('"human_verified":true');
+    expect(db.taskPlan("w").steps).toEqual(before.steps);
+    await deliver(title+criteria);
+    expect(db.taskPlan("w").steps[0]).toMatchObject({verdict:"accepted",ai_done:{note:expect.stringContaining(item.verification)}});
+  });
+  it("preserves both independent checks when a batch includes verified and new work",async()=>{
+    verify("s1");
+    policy("ready");
+    const second={step:2,title:"需要真实收件",delivery:"真实收件已到达",verification:"收件端核对成功"};
+    await deliver("核对交付并完成收件",[item,second],text+second.delivery+"，"+second.verification);
+    const plan=db.taskPlan("w");
+    expect(plan.steps.map(s=>[s.verdict,!!s.ai_done])).toEqual([["accepted",true],["open",true],["open",false]]);
+    expect(planAllowsNext(plan.steps[1]!)).toBe(false);
+  });
+  it("requires a visible criterion or plan-specific sharing and honors opt-out",async()=>{
+    await deliver("执行"+title);
+    expect(a.calls[0]?.prompt).not.toContain(criteria);
+    expect(db.taskPlan("w").revision).toBe(1);
+    policy("off");
+    await deliver(title+criteria);
+    expect(a.calls.at(-1)?.prompt).not.toContain("plan_delivery");
+    expect(db.taskPlan("w").revision).toBe(1);
+    policy("ready");
+    await deliver("继续");
+    expect(a.calls.at(-1)?.prompt).toContain("修复界面边距");
+    expect(a.calls.at(-1)?.prompt).not.toContain("实际到账");
+    expect(db.taskPlan("w").revision).toBe(2);
+  });
+  it("records verified chat delivery when notifying @人类 for review without blocking",async()=>{
+    policy("ready");
+    await deliver("继续",[item],"@人类 "+text+" 请核验。");
+    const step=db.taskPlan("w").steps[0]!;
+    expect(step.verdict).toBe("open");
+    expect(step.ai_done?.note).toContain("回环测试通过");
+  });
+  it("hides sealed blind choices and completions from inbox and quotes solo transcript numbers on publish",async()=>{
+    a.enqueue(delta("SEALED_CHOICE_BODY\n```myai-action\n"+JSON.stringify({
+      question:{mode:"required",question:"SEALED_QUESTION_SECRET"},
+      choices:[{id:"yes",label:"同意"}],
+    })+"\n```"));
+    b.enqueue(delta("SEALED_PLAIN_BODY"));
+    const tickets=runner.blind("w",["claude","codex"],"盲答秘密问题");
+    const results=await Promise.all(tickets.map(t=>t.done));
+    const groupId=results[0]!.run.blind_group_id!;
+    const beforeInbox=db.listInbox();
+    expect(JSON.stringify(beforeInbox)).not.toContain("SEALED_CHOICE_BODY");
+    expect(JSON.stringify(beforeInbox)).not.toContain("SEALED_QUESTION_SECRET");
+    expect(beforeInbox.items.some(i=>i.kind==="completed" || i.kind==="decision")).toBe(false);
+    runner.publishBlind("w",groupId);
+    const mainMsgs=db.listMessages("w","main");
+    expect(mainMsgs.some(m=>m.content_md.startsWith("> [claude #2]\nSEALED_CHOICE_BODY"))).toBe(true);
+    expect(mainMsgs.some(m=>m.content_md.startsWith("> [codex #2]\nSEALED_PLAIN_BODY"))).toBe(true);
+  });
+  it("does not require a checkmark command when the user simply assigns a numbered step",async()=>{
+    policy("ready");
+    await deliver("帮我做完任务树第 1 步");
+    expect(a.calls.at(-1)?.prompt).not.toContain("修复界面边距");
+    expect(db.taskPlan("w").steps[0]?.ai_done?.note).toContain("回环测试通过");
+  });
+  it("ignores a stale delivery if the plan was edited while working",async()=>{
+    policy("ready");
+    const off=db.subscribe(e=>{
+      if(e.type==="run_status" && e.status==="running")db.updateTaskPlan({work_id:"w",revision:1,request_id:"edit",
+        action:{...define,goal:"新目标"}});
+    });
+    const result=await deliver("继续");
+    off();
+    expect(result.run.status).toBe("completed");
+    expect(db.taskPlan("w").steps[0]?.ai_done).toBeUndefined();
+    expect(db.taskPlan("w").revision).toBe(2);
+  });
+  it("rejects unsupported, ambiguous, blocked, paused, mixed and stale deliveries",async()=>{
+    policy("ready");
+    await deliver("只讨论，不要打勾");
+    await deliver("继续",[{...item,title:"错的标题"}]);
+    await deliver("继续",[item],"我接下来会做");
+    await deliver("继续",[{...item,verification:"等待实际收件，尚未验证"}],"已安装手机桥，等待实际收件，尚未验证");
+    await deliver("继续",[item,{...item,step:2,title:"需要真实收件"}]);
+    await deliver("继续",[item],"@人类 需要你授权后才能继续。"+text);
+    a.enqueue(delta(text+block(JSON.stringify({plan_delivery:[item],choices:[{id:"ok",label:"批准"}]}))));
+    await runner.dispatch({...first,trigger_msg_id:send("claude","继续").id}).done;
+    expect(db.taskPlan("w").revision).toBe(1);
+    db.updateTaskPlan({work_id:"w",revision:1,request_id:"pause",action:{kind:"pause",step_id:"s1"}});
+    await deliver("继续");
+    expect(db.taskPlan("w").revision).toBe(2);
+    db.updateTaskPlan({work_id:"w",revision:2,request_id:"change",
+      action:{...define,steps:[...define.steps,{...define.steps[0]!,id:"s4"}]}});
+    expect(db.taskPlan("w").chat_checks).toBe("visible");
+    policy("ready");
+    await deliver("继续",[{...item,step:4}]);
+    expect(db.taskPlan("w").revision).toBe(3);
+    const offerStep={...item,step:3,title:"修复界面边距"};
+    const off=db.subscribe(e=>{if(e.type==="run_status" && e.status==="running")policy("off");});
+    await deliver("继续",[offerStep]);
+    off();
+    expect(db.taskPlan("w").chat_checks).toBe("off");
+    expect(db.taskPlan("w").revision).toBe(3);
+  });
+  it("keeps independent parallel deliveries and rejects a second report on the same step",async()=>{
+    policy("ready");
+    const {chatOffer,recordChatDelivery}=await import("../src/orchestrator/chatDelivery.ts");
+    const offer=chatOffer(db,"w","继续","")!;
+    const old=await deliver("继续");
+    const third={step:3,title:"修复界面边距",delivery:"已修复界面边距",verification:"窄屏显示通过"};
+    const proof="已修复界面边距，窄屏显示通过";
+    a.enqueue(delta(proof));
+    const r=await runner.dispatch({...first,trigger_msg_id:send("claude","检查边距").id}).done;
+    recordChatDelivery(db,offer,r.message!,[third],proof,x=>x);
+    expect(db.taskPlan("w").steps.map(s=>!!s.ai_done)).toEqual([true,false,true]);
+    expect(()=>recordChatDelivery(db,offer,old.message!,[item],text,x=>x)).toThrow();
+    expect(db.taskPlan("w").revision).toBe(3);
+  });
+  it("allows multiple independent reports, without changing an existing release",async()=>{
+    policy("ready");
+    const third={step:3,title:"修复界面边距",delivery:"已修复界面边距",verification:"窄屏显示通过"};
+    await deliver("做完这两件事",[item,third],text+"已修复界面边距，窄屏显示通过");
+    expect(db.taskPlan("w").steps.map(s=>!!s.ai_done)).toEqual([true,false,true]);
+    db.updateTaskPlan({work_id:"w",revision:3,request_id:"release",action:{kind:"allow_next",step_id:"s1"}});
+    await deliver("继续",[{step:2,title:"需要真实收件",delivery:"手机已收到包裹",verification:"签收记录一致"}],"手机已收到包裹，签收记录一致");
+    expect(db.taskPlan("w").steps.map(s=>s.ai_done?.wait_for_review)).toEqual([false,true,true]);
+  });
+});
+
+it("offers a change only for the requested step and never approves from the agent reply",async()=>{
+  db.updateTaskPlan({work_id:"w",revision:0,request_id:"init",action:{kind:"define",goal:"测试",steps:[
+    {id:"a",title:"目标",criteria:"",depends_on:[]},{id:"b",title:"其他步骤不随提示发送",criteria:"",depends_on:[]},
+  ]}});
+  async function reply(request:string,step:number) {
+    const msg=send("claude",request);
+    a.enqueue(delta("已核对"+block(JSON.stringify({plan_proposal:{kind:"complete",step,reason:"通过"}}))));
+    return (await runner.dispatch({...first,trigger_msg_id:msg.id}).done).message!;
+  }
+  await reply("普通对话",1);
+  await reply("[MyAI Task r1 #1]\n请核对",2);
+  expect(db.taskPlan("w").proposals).toBeUndefined();
+  const message=await reply("[MyAI Task r1 #1]\n请核对",1);
+  expect(a.calls.at(-1)?.prompt).toContain("plan_proposal");
+  expect(a.calls.at(-1)?.prompt).not.toContain("其他步骤不随提示发送");
+  expect(message.choices_json).toBeNull();
+  expect(db.taskPlan("w").proposals).toMatchObject([{message_id:message.id,status:"pending"}]);
+  expect(db.taskPlan("w").revision).toBe(1);
+});
+
+it("lets a roundtable member request AI completion for one numbered task only",async()=>{
+  db.updateTaskPlan({work_id:"w",revision:0,request_id:"start",action:{kind:"define",goal:"测试",steps:[
+    {id:"a",title:"步骤",criteria:"",depends_on:[]},{id:"b",title:"不要注入",criteria:"",depends_on:[]},
+  ]}});
+  for (const request of ["任务树第1、2项打勾","任务树第1步和第2步完成","任务1完成了，帮我打勾"]) {
+    const msg=send("main",request);
+    a.enqueue(delta("测试已通过"+block(JSON.stringify({plan_proposal:{kind:"complete",step:1,reason:"测试通过"}}))));
+    await runner.dispatch({...first,room:"main",trigger_msg_id:msg.id}).done;
+    if(request.startsWith("任务树")) expect(db.taskPlan("w").proposals).toBeUndefined();
+  }
+  const plan=db.taskPlan("w");
+  expect(plan.proposals).toMatchObject([{room:"main",status:"pending"}]);
+  expect(plan.steps[0].ai_done).toBeUndefined();
+  expect(a.calls.at(-1)?.prompt).not.toContain("不要注入");
+  const after=db.resolvePlanProposal({work_id:"w",revision:1,message_id:plan.proposals![0].message_id,decision:"approve"});
+  expect(after.steps[0]).toMatchObject({verdict:"open",ai_done:{note:"测试通过",wait_for_review:true}});
+});
+
+it("records scoped checks without approving, releasing or replaying a stale selection",async()=>{
+  db.updateTaskPlan({work_id:"w",revision:0,request_id:"start",action:{kind:"define",goal:"测试",
+    steps:[1,2,3].map(n=>({id:"s"+n,title:"步骤"+n,criteria:"",depends_on:n===1?[]:["s"+(n-1)]}))}});
+  const reply=async(request:string,steps:number[])=>{
+    const msg=send("main",request);
+    const items=steps.map(step=>({step,reason:"单测通过"+step}));
+    a.enqueue(delta("已核对"+block(JSON.stringify({plan_proposal:steps.length===1?
+      {kind:"complete",...items[0]}:{kind:"batch_complete",items}}))));
+    await runner.dispatch({...first,room:"main",trigger_msg_id:msg.id}).done;
+  };
+  const batch="[MyAI Tasks r1 #1,2]\n"+aiCheckRequest.zh+"\n> 1. 测试\n> 2. 验证";
+  await reply(batch,[1,3]);
+  await reply(batch+"\n不要执行",[1,2]);
+  await reply("请检查任务树第1～2步，完成后直接打勾？",[1,2]);
+  expect(db.taskPlan("w").revision).toBe(1);
+  await reply("请检查任务树第 1～2 步，完成后直接打勾",[1,2]);
+  expect(a.calls.at(-1)?.prompt).toContain("系统校验后自动标记");
+  const plan=db.taskPlan("w");
+  expect(plan.revision).toBe(3);
+  expect(plan.steps.map(s=>s.ai_done?.note)).toEqual(["单测通过1","单测通过2",undefined]);
+  expect(plan.steps.every(s=>s.verdict==="open" && !planAllowsNext(s))).toBe(true);
+  await reply("[MyAI Task r1 #3]\n"+aiCheckRequest.zh,[3]);
+  expect(db.taskPlan("w").revision).toBe(3);
+  await reply("[MyAI Task r3 #3]\n"+aiCheckRequest.en+"\n> verify",[3]);
+  expect(db.taskPlan("w").steps[2]?.ai_done?.wait_for_review).toBe(true);
+  const allow=(step_id:string)=>db.updateTaskPlan({work_id:"w",revision:4,request_id:"release",
+    action:{kind:"allow_next",step_id}});
+  expect(()=>allow("s2")).toThrow(/前置/);
+  const released=allow("s1");
+  expect(released.steps.map(planAllowsNext)).toEqual([true,false,false]);
+  expect(released.steps.every(s=>s.ai_done && s.verdict==="open")).toBe(true);
+});
+
+it("scopes a batch to the human range or revision-stamped selection without granting review permissions",async()=>{
+  db.updateTaskPlan({work_id:"w",revision:0,request_id:"start",action:{kind:"define",goal:"测试",
+    steps:[1,2,3].map(n=>({id:"s"+n,title:"未发送的任务"+n,criteria:"",depends_on:[]}))}});
+  const reply=async(request:string,steps:number[])=>{
+    const msg=send("main",request);
+    a.enqueue(delta("已核对"+block(JSON.stringify({plan_proposal:{kind:"batch_complete",
+      items:steps.map(step=>({step,reason:"核验依据"+step}))}}))));
+    await runner.dispatch({...first,room:"main",trigger_msg_id:msg.id}).done;
+  };
+  await reply("请检查任务树第1～2步，完成后申请打勾",[1,3]);
+  await reply("[MyAI Tasks r0 #1,2]\n旧请求",[1,2]);
+  await reply("任务树第1步完成",[1,2]);
+  await reply("普通对话",[1,2]);
+  expect(db.taskPlan("w").proposals).toBeUndefined();
+  await reply("请检查任务树第 1～2 步，完成后申请打勾",[1,2]);
+  expect(a.calls.at(-1)?.prompt).toContain("batch_complete");
+  expect(a.calls.at(-1)?.prompt).not.toContain("未发送的任务3");
+  await reply("[MyAI Tasks r1 #1,3]\n检查选中项",[1,3]);
+  expect(db.taskPlan("w").proposals).toHaveLength(2);
+  expect(db.taskPlan("w").revision).toBe(1);
+});
+it("binds a direct task tree request without attaching unrelated steps or accepting a mixed action",async()=>{
+  db.updateTaskPlan({work_id:"w",revision:0,request_id:"plan",action:{kind:"define",goal:"测试",steps:[
+    {id:"a",title:"私人目标",criteria:"",depends_on:[]},
+  ]}});
+  const msg=send("claude","请帮我勾选任务树第 1 步");
+  const plan_proposal={kind:"complete",step:1,reason:"核对完毕"};
+  a.enqueue(delta("核对"+block(JSON.stringify({plan_proposal,choices:[{id:"approve",label:"通过"}]}))));
+  await runner.dispatch({...first,trigger_msg_id:msg.id}).done;
+  expect(db.taskPlan("w").proposals).toBeUndefined();
+  a.enqueue(delta("核对"+block(JSON.stringify({plan_proposal}))));
+  const result=await runner.dispatch({...first,trigger_msg_id:msg.id}).done;
+  expect(db.getMessage("w",result.message!.id).has_plan_proposal).toBe(true);
+  expect(db.taskPlan("w").steps[0].verdict).toBe("open");
+  expect(a.calls.at(-1)?.prompt).not.toContain("私人目标");
+});
+
+it("requires an explicit recovery check before a restarted blind turn is retried",async()=>{
+  a.enqueue(delta("first"));b.enqueue(new Error("daemon_restart"));
+  const [,lost]=await Promise.all(runner.blind("w",["claude","codex"],"check").map(t=>t.done));
+  expect(lost.run.error_text).toBe("daemon_restart");
+  expect(()=>runner.retryBlind("w",lost.run.id)).toThrow(/中断/);
+  expect(b.calls).toHaveLength(1);
+  db.checkRecovery({work_id:"w",run_id:lost.run.id,revision:0,decision:"checked"});
+  expect(b.calls).toHaveLength(1);
+  b.enqueue(delta("retry"));
+  const next=await runner.retryBlind("w",lost.run.id).done;
+  expect(next.run.status).toBe("completed");
+  expect(b.calls).toHaveLength(2);
+});
+
+it("trims older multi-byte Chinese context by UTF-8 byte budget while preserving the triggering message", async () => {
+  const driver = new GeminiDriver("agy");
+  expect(driver.maxPromptBytes).toBeTypeOf("number");
+  expect(driver.maxPromptBytes!).toBeLessThanOrEqual(128 * 1024);
+
+  const msgs: Message[] = [];
+  for (let i = 1; i <= 60; i++) {
+    msgs.push(send("main", `第${i}条：` + "中".repeat(700)));
+  }
+  const latest = send("main", "最新触发指令：请基于当前结论继续执行");
+  msgs.push(latest);
+
+  const inc = buildContext(msgs, "gemini", 0, false, latest.id, new Map(), undefined, undefined, undefined, undefined, 20_000);
+  expect(Buffer.byteLength(inc.prompt, "utf8")).toBeLessThanOrEqual(20_000);
+  expect(inc.prompt).toContain("最新触发指令：请基于当前结论继续执行");
+  expect(inc.prompt).toContain("中间省略");
+  expect(inc.ids.at(-1)).toBe(latest.id);
+  expect(inc.ids.length).toBeLessThan(msgs.length);
+
+  const reb = buildContext(msgs, "gemini", 0, true, latest.id, new Map(), undefined, undefined, undefined, undefined, 20_000);
+  expect(Buffer.byteLength(reb.prompt, "utf8")).toBeLessThanOrEqual(20_000);
+  expect(reb.prompt).toContain("最新触发指令：请基于当前结论继续执行");
+  expect(reb.ids).toContain(latest.id);
+
+  // Trigger message older than trailing replies (serial roundtable) is still preserved within the byte budget.
+  const serialTrigger = msgs[msgs.length - 5]!;
+  const serial = buildContext(msgs, "gemini", 0, false, serialTrigger.id, new Map(), undefined, undefined, undefined, undefined, 20_000);
+  expect(Buffer.byteLength(serial.prompt, "utf8")).toBeLessThanOrEqual(20_000);
+  expect(serial.prompt).toContain(`第${msgs.length - 5}条：`);
+  expect(serial.ids).toContain(serialTrigger.id);
+
+  // Runner enforces adapter.maxPromptBytes so the assembled prompt stays below the CLI truncation cliff.
+  const capped = Object.assign(new MockDriver({ supportsPerTurnSystemPrompt: false }), { maxPromptBytes: 24 * 1024 });
+  const cappedRunner = new Runner(db, {
+    gemini: { adapter: capped, label: "哈基咪", scratchDir: "F:/data/works" },
+  });
+  capped.enqueue(ref("agy-conv"), delta("已收到最新指令"));
+  const res = await cappedRunner.dispatch({ work_id: "w", room: "main", agent_id: "gemini", trigger_msg_id: latest.id }).done;
+  expect(res.run.status).toBe("completed");
+  expect(capped.calls).toHaveLength(1);
+  expect(Buffer.byteLength(capped.calls[0]!.prompt, "utf8")).toBeLessThanOrEqual(24 * 1024);
+  expect(capped.calls[0]!.prompt).toContain("最新触发指令：请基于当前结论继续执行");
+});
+
+it("auto-returns completed solo ask_peer results to the origin room and @mentions the requester in roundtable", async () => {
+  db.updateWork("w", { auto_approve_peer_ask: true, max_relay_hops: 3 });
+
+  // Case 1: Roundtable ask_peer -> solo room -> auto-return to main with @requester and wake requester
+  const askFromMain = { ask_peer: { target: "codex", reason: "独立核算", question: "核算最终误差" } };
+  a.enqueue(delta("派给 codex 单间核算" + block(JSON.stringify(askFromMain))));
+  b.enqueue(delta("单间核算结果：误差 0.12%"));
+  a.enqueue(delta("收到核算结果，已整理进结论"));
+  await runner.roundtable(send("main", "@claude 请推进核算"), {}, ["claude"]).done;
+  await vi.waitFor(() => {
+    expect(a.calls).toHaveLength(2);
+    expect(b.calls).toHaveLength(1);
+  });
+  const mainMsgs = db.listMessages("w", "main");
+  const returnedMain = mainMsgs.find((m) => m.intent === "quote" && m.content_md.includes("单间核算结果：误差 0.12%"));
+  expect(returnedMain).toBeTruthy();
+  expect(returnedMain!.content_md.startsWith("@claude\n")).toBe(true);
+  expect(JSON.parse(returnedMain!.mentions_json)).toEqual(["claude"]);
+
+  // Case 2: Solo ask_peer -> peer solo room -> auto-return to requester's solo room (not main)
+  const askFromSolo = { ask_peer: { target: "codex", reason: "单间复核", question: "只读复核脚本", recommended_room: "solo" } };
+  a.enqueue(delta("请 codex 单间复核" + block(JSON.stringify(askFromSolo))));
+  b.enqueue(delta("脚本复核通过"));
+  a.enqueue(delta("单间已收到复核通过"));
+  await runner.dispatch({ ...first, trigger_msg_id: send("claude", "请找 codex 复核").id }).done;
+  await vi.waitFor(() => {
+    expect(a.calls).toHaveLength(4);
+    expect(b.calls).toHaveLength(2);
+  });
+  const claudeSoloMsgs = db.listMessages("w", "claude");
+  const returnedSolo = claudeSoloMsgs.find((m) => m.intent === "quote" && m.content_md.includes("脚本复核通过"));
+  expect(returnedSolo).toBeTruthy();
+  expect(returnedSolo!.content_md.startsWith("@claude")).toBe(false);
+  expect(db.listMessages("w", "main").some((m) => m.content_md.includes("脚本复核通过"))).toBe(false);
+
+  // Case 3: When peer emits a human choice card, do NOT auto-return
+  const askBlocked = { ask_peer: { target: "codex", reason: "需要确认", question: "执行前请核对" } };
+  a.enqueue(delta("派单" + block(JSON.stringify(askBlocked))));
+  b.enqueue(delta("需要人类确认" + block(JSON.stringify({ choices: [{ id: "go", label: "继续" }] }))));
+  await runner.roundtable(send("main", "@claude 再派一次"), {}, ["claude"]).done;
+  await vi.waitFor(() => expect(b.calls).toHaveLength(3));
+  await new Promise((r) => setTimeout(r, 40));
+  expect(a.calls).toHaveLength(5);
+  expect(db.listMessages("w", "main").some((m) => m.content_md.includes("需要人类确认"))).toBe(false);
+});
+
+it("requires opt-in, preserves independent answers and runs one counterexample-first round on publication",async()=>{
+  a.enqueue(delta("依据｜支持｜通过｜https://a.test/doc｜查原文｜正常｜样本少｜复测"));
+  b.enqueue(delta("依据｜反例｜失败｜https://b.test/doc｜实测｜失败日志｜单机｜复现"));
+  const jobs=runner.blind("w",["claude","codex"],"核验",{deepCheck:true});
+  await Promise.all(jobs.map(t=>t.done));
+  expect(a.calls[0].prompt).toContain("查原始出处");
+  expect(b.calls[0].prompt).not.toContain("样本少");
+  const first=db.listBlindGroups("w")[0]!;
+  expect(first.report).toBeUndefined();
+  expect(()=>db.editProof("w",first.id,0,"same")).toThrow();
+  a.enqueue(delta("无新增")); b.enqueue(delta("无新增"));
+  runner.publishBlind("w",first.id,true);
+  runner.publishBlind("w",first.id,true);
+  await vi.waitFor(()=>expect(db.listRuns("w").every(r=>r.ended_at!==null)).toBe(true));
+  expect(a.calls).toHaveLength(2);
+  expect(a.calls[1].prompt).toContain("失败日志");
+  expect(a.calls[1].prompt.indexOf("失败日志")).toBeLessThan(a.calls[1].prompt.indexOf("样本少"));
+  const second=db.listBlindGroups("w")[1]!;
+  expect(()=>runner.publishBlind("w",second.id,true)).toThrow();
+  runner.publishBlind("w",second.id);
+  expect(db.listBlindGroups("w")[1]?.report?.round).toBe(2);
+  db.editProof("w",first.id,0,"修正归组");
+  db.editProof("w",first.id,1,undefined,true);
+  const rows=db.listBlindGroups("w")[0]!.report!.rows;
+  expect(rows[0]?.override).toBe("修正归组");
+  expect(rows[1]?.withdrawn).toBe(true);
+  expect(b.calls).toHaveLength(2);
+});
+
+it("does not spend another round on no findings or on an ordinary blind group",async()=>{
+  for(const deepCheck of [true,false]){
+    a.enqueue(delta("无新增")); b.enqueue(delta("没有新发现"));
+    const jobs=runner.blind("w",["claude","codex"],"核验",{deepCheck});
+    await Promise.all(jobs.map(t=>t.done));
+    const group=db.listBlindGroups("w").at(-1)!;
+    if(!deepCheck)expect(()=>runner.publishBlind("w",group.id,true)).toThrow();
+    runner.publishBlind("w",group.id,deepCheck);
+    if(deepCheck)expect(db.listBlindGroups("w")[0]?.report?.reason).toContain("已停止");
+  }
+  expect(a.calls).toHaveLength(2);
+  expect(b.calls).toHaveLength(2);
 });

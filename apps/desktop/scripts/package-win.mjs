@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import { dirname, join, resolve, basename } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -48,6 +49,17 @@ async function smoke() {
     const reviews=await fetch(reviewUrl,{headers});
     assert.equal(reviews.status,200);
     assert.deepEqual(await reviews.json(),{current_head:null,reviews:[],pending_decisions:[]});
+    // Exercise the packaged Electron runtime, using only the isolated profile.
+    const key=randomUUID();
+    const secret=origin+"/api/config/agents/local/secret";
+    const saved=await fetch(secret,{method:"PUT",headers,body:JSON.stringify({apiKey:key})});
+    assert.equal(saved.status,200);
+    const auth=await saved.json();
+    assert.ok(auth.configured && auth.storage==="dpapi" && !JSON.stringify(auth).includes(key));
+    const record=JSON.parse(await readFile(join(profile,"secrets.json"),"utf8")).agents.local;
+    assert.ok(record.dpapiV1 && !("apiKey" in record) && !JSON.stringify(record).includes(key));
+    assert.equal((await fetch(secret,{method:"DELETE",headers})).status,200);
+    assert.ok(!JSON.parse(await readFile(join(profile,"secrets.json"),"utf8")).agents.local);
   } finally { await child.stop(); }
   const lock = new DatabaseSync(join(profile,"daemon-lock.sqlite"));
   try { lock.exec("BEGIN EXCLUSIVE; ROLLBACK"); } finally { lock.close(); }
@@ -58,10 +70,11 @@ try {
   await cp(runtime,bundle,{recursive:true,filter:path => basename(path) !== "default_app.asar"});
   await rename(join(bundle,"electron.exe"),exe);
   await mkdir(app,{recursive:true});
-  for (const name of ["LICENSE","README.md"]) await cp(join(workspace,name),join(bundle,name === "LICENSE" ? "LICENSE-MyAI.txt" : name));
+  for (const name of ["LICENSE","README.md","SECURITY.md"]) await cp(join(workspace,name),join(bundle,name === "LICENSE" ? "LICENSE-MyAI.txt" : name));
   const {name,productName,version,type,main} = JSON.parse(await readFile(join(desktop,"package.json"),"utf8"));
   await writeFile(join(app,"package.json"),JSON.stringify({name,productName,version,type,main}));
   await cp(join(desktop,"dist"),join(app,"dist"),{recursive:true});
+  await access(join(app,"dist","MyAI-Fullscreen.exe"));
   const daemon = join(workspace,"apps","daemon");
   const packagedDaemon = join(app,"apps","daemon");
   await mkdir(packagedDaemon,{recursive:true});
@@ -80,7 +93,7 @@ try {
   await smoke();
   await promisify(execFile)("tar.exe",["-a","-cf",join(stage,archive),"-C",stage,"MyAI"],{windowsHide:true});
   await rename(join(stage,archive),join(release,archive));
-  console.log("Verified packaged daemon, Web UI, settings and lock release:", join(release,archive));
+  console.log("Verified packaged daemon, Web UI, settings, Windows key protection and lock release:", join(release,archive));
 } finally {
   await rm(stage,{recursive:true,force:true,maxRetries:4,retryDelay:250});
 }

@@ -1,3 +1,4 @@
+import { KeyStorageHint } from "./KeyStorageHint.tsx";
 import { useState } from "react";
 import {
   AlertTriangle,
@@ -106,7 +107,7 @@ export function EngineDrawer({
 
   const authBadge = (() => {
     const s = health?.auth_status;
-    if (s === "expired") return { label: t.authExpired, cls: "bg-[var(--status-err-bg)] text-[var(--status-err)]" };
+    if (s === "expired" || s === "logged_out") return { label: s === "logged_out" ? t.authLoggedOut : t.authExpired, cls: "bg-[var(--status-err-bg)] text-[var(--status-err)]" };
     if (s === "missing_key") return { label: t.authMissingKey, cls: "bg-[var(--status-warn-bg)] text-[var(--status-warn)]" };
     if (s === "ok") return { label: t.authOk, cls: "bg-[var(--status-ok-bg)] text-[var(--status-ok)]" };
     return { label: t.authUnknown, cls: "bg-[var(--bg-subtle)] text-[var(--text-muted)]" };
@@ -270,16 +271,7 @@ export function EngineDrawer({
                     {agent.auth.masked_hint ?? "—"}
                   </span>
                 </div>
-                <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                  {t.loginGuideApiKey}
-                </p>
-                <div className="text-[11px] text-[var(--text-secondary)]">
-                  {agent.auth.source === "secret"
-                    ? t.keySourceSecret
-                    : agent.auth.source === "env"
-                      ? t.keySourceEnv
-                      : t.keySourceNone}
-                </div>
+                <KeyStorageHint auth={agent.auth} />
                 <input
                   type="password"
                   value={apiKeyInput}

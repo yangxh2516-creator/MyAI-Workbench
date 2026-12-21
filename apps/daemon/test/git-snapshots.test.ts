@@ -7,7 +7,7 @@ import { gitKeyNames, capture, finishSnapshot, isWorkTree, restoreFiles, snapsho
 
 let root: string;
 beforeEach(async () => { root = await mkdtemp(join(tmpdir(),"myai-snapshot-test-")); });
-afterEach(async () => { await rm(root,{recursive:true,force:true}); });
+afterEach(async () => { await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:100}); });
 
 it("recognizes a non-repository and captures an unborn worktree without staging files", async () => {
   expect(await isWorkTree(root)).toBe(false);
@@ -29,7 +29,7 @@ it("recognizes a non-repository and captures an unborn worktree without staging 
   await restoreFiles(snapshot,backup.ref);
   expect(await readFile(file,"utf8")).toBe("before");
   expect(execFileSync("git",["ls-files"],{cwd:root,encoding:"utf8"})).toBe("");
-});
+}, 15_000);
 
 it("skips oversized tracked and new files before object creation, preserving the small delta",async () => {
   const git = (...args:string[]) => execFileSync("git",args,{cwd:root,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();

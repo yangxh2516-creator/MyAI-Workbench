@@ -130,9 +130,9 @@ export function SettingsModal({
                               : t.authMissingKey}
                           </span>
                         )}
-                        {health?.auth_status === "expired" && (
+                        {(health?.auth_status === "expired" || health?.auth_status === "logged_out") && (
                           <span className="rounded bg-[var(--status-err-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-err)]">
-                            {t.authExpired}
+                            {health.auth_status === "logged_out" ? t.authLoggedOut : t.authExpired}
                           </span>
                         )}
                       </div>

@@ -1,0 +1,12 @@
+body {margin:0;background:#0c0d0e}
+#root {height:100vh;height:100dvh;max-width:540px;margin:auto}
+.reader .ph-page {padding:clamp(28px,10vh,88px) 26px 30px}
+.reader section>svg {color:var(--m);width:32px;height:32px;margin-bottom:14px}
+.reader h1 {font-size:24px}
+.reader p {margin-bottom:22px;color:var(--soft)}
+.reader input {display:block;background:#222426;color:var(--fg);font:inherit;font-size:16px;min-height:48px;padding:0 14px;border:1px solid #515459;border-radius:9px;width:100%;margin-top:7px}
+.reader input:focus-visible {outline:2px solid var(--m)}
+.reader button {margin:20px 0 12px;width:100%;background:var(--m);color:#123029;font-weight:650;border-radius:10px;min-height:48px}
+.reader button:disabled {opacity:.5}
+.reader .reader-code {display:block;font-size:42px;letter-spacing:.12em;color:var(--m);margin:22px 0}
+.reader [role=alert] {color:var(--warn)}

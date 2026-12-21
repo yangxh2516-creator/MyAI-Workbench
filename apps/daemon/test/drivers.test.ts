@@ -18,6 +18,47 @@ function replay(driver: ProcessDriver, file: string, input = turn) {
   return events;
 }
 describe("recorded wire protocols", () => {
+  it("counts only new agy steps across the captured conversation, including cached reads once",()=>{
+    const first=replay(agy,"gemini/new-session");
+    const session=first.find(e=>e.kind==="session_ref")!;
+    const second=replay(agy,"gemini/resume",{...turn,sessionRef:session.ref});
+    const usage=[first,second].map(events=>events.find(e=>e.kind==="usage")!.usage);
+    const totals=usage.map(u=>u.input_tokens!+u.output_tokens!);
+    expect(totals).toEqual([10821,11830]);
+    expect(totals[0]!+totals[1]!).toBe(22651);
+    expect(usage[1]).toMatchObject({input_tokens:11826,cached_input_tokens:8780,output_tokens:4,
+      context_tokens:11826,usage_scope:"turn"});
+    expect(replay(agy,"gemini/read-denied").find(e=>e.kind==="usage")?.usage)
+      .toMatchObject({input_tokens:21984,cached_input_tokens:8796,output_tokens:314,context_tokens:11144});
+  });
+  it("deduplicates repeated step frames and keeps the last context size across tools",()=>{
+    const d=agy.decoder({...turn,sessionRef:"s"});
+    d.parse({event:"init",conversation_id:"s"});
+    for(const i of [4,4,6]){
+      d.parse({event:"step_update",step_update:{step_index:i,step_type:"agent_response",state:"DONE",
+        usage:{input_tokens:i,cache_read_tokens:5,output_tokens:3,thinking_tokens:1}}});
+    }
+    const event=d.parse({event:"result",result:{status:"SUCCESS",usage:{input_tokens:1000,output_tokens:40}}})
+      .find(e=>e.kind==="usage");
+    expect(event).toMatchObject({usage:{usage_scope:"turn",input_tokens:20,cached_input_tokens:10,
+      output_tokens:6,reasoning_tokens:2,context_tokens:11},agyTotal:{input_tokens:1000,output_tokens:40}});
+  });
+
+  it("only treats refused or failed Codex tools as permission diagnostics", () => {
+    const decoder = codex.decoder(turn);
+    const parse = (item: object, type = "item.completed") => decoder.parse({type, item: {type:"command_execution", ...item}})
+      .filter(e => e.kind === "permission_denied");
+    const source = 'if (/blocked by policy|permission denied/i.test(output)) {';
+    expect(parse({status:"completed", exit_code:0, aggregated_output:source})).toEqual([]);
+    expect(parse({status:"completed", exit_code:0, aggregated_output:"Permission denied"})).toEqual([]);
+    expect(parse({status:"failed", exit_code:1, aggregated_output:source})).toEqual([]);
+    expect(parse({status:"failed", exit_code:1, aggregated_output:"Permission denied"}, "item.started")).toEqual([]);
+    expect(parse({status:"failed", exit_code:1, aggregated_output:"cat: file: Permission denied"}))
+      .toMatchObject([{kind:"permission_denied",operation:"command"}]);
+    expect(parse({type:"file_change",status:"declined"})).toMatchObject([{operation:"file"}]);
+    expect(parse({type:"mcp_tool_call",error:{message:"Access is denied."}})).toMatchObject([{operation:"tool"}]);
+    expect(parse({status:"failed", exit_code:1, aggregated_output:"file not found"})).toEqual([]);
+  });
   it.each([true, false])("gates Claude write-mode Bash (%s)", allowWriteBash => {
     const args = claude.invocation({...turn, accessMode:"write", allowWriteBash}).args.at(-1)!;
     const decoded = [...args.matchAll(/'([A-Za-z0-9+/=]+)'/g)].map(m => Buffer.from(m[1],"base64").toString());
@@ -119,13 +160,25 @@ describe("recorded wire protocols", () => {
   });
   it.each([["codex", codex], ["gemini", agy]] as const)("%s new/resume and read probe", (folder, driver) => {
     for (const [file, text] of [["new-session", "OK"], ["resume", "MAPLE37"]]) {
-      const events = replay(driver, folder + "/" + file);
+      const input = folder === "codex" && file === "resume"
+        ? { ...turn, sessionRef: "00000000-0000-4000-8000-000000000001" }
+        : turn;
+      const events = replay(driver, folder + "/" + file, input);
       expect(events.find(e => e.kind === "session_ref")).toBeDefined();
       expect(events.flatMap(e => e.kind === "text_delta" ? [e.text] : []).join("")).toContain(text);
     }
     const events = replay(driver, folder + "/read-denied");
     if (driver === agy) expect(events.some(e => e.kind === "permission_denied")).toBe(true);
     else expect(events.some(e => e.kind === "text_delta" && e.text.includes("DENIED"))).toBe(true);
+  });
+  it("reads only known Claude windows and treats missing utilization as unknown",()=>{
+    const parser=claude.decoder(turn);
+    const result=parser.parse({type:"rate_limit_event",rate_limit_info:{status:"allowed",resetsAt:1800000000,rateLimitType:"five_hour",
+      secret:"PRIVATE",unifiedWindows:{seven_day:{status:"allowed_warning",utilization:0.81,resetsAt:1800000001}}}});
+    expect(result).toEqual([{kind:"claude_quota",windows:[
+      {window:"five_hour",remaining:undefined,reset:new Date(1800000000000).toISOString(),limited:false},
+      {window:"seven_day",remaining:19,reset:new Date(1800000001000).toISOString(),limited:false}]}]);
+    expect(parser.parse({type:"rate_limit_event",rate_limit_info:{status:"allowed",utilization:81,resetsAt:1e30,rateLimitType:"five_hour"}})).toEqual([]);
   });
   it("maps explicit limit errors, reset timestamps and silently replaced agy sessions", () => {
     expect(claude.decoder(turn).parse({ type: "rate_limit_event", rate_limit_info: {status:"rejected", resetsAt: 100} }))
@@ -218,4 +271,29 @@ it("maps Codex fullAccess, live web_search, and read-mode extra dirs while keepi
   const agyBlindArgs = agy.invocation({ ...turn, accessMode: "write", fullAccess: true, frozenMaterialsOnly: true }).args;
   expect(agyBlindArgs).toContain("--sandbox");
   expect(agyBlindArgs).not.toContain("--dangerously-skip-permissions");
+});
+
+it.each(["ultra", "persistent", "future-v2"] as const)("passes Codex %s to exec without changing the sandbox", effort => {
+  const args = codex.invocation({...turn, model:"gpt-6.3-astra", effort}).args;
+  expect(args).toContain("model_reasoning_effort=" + JSON.stringify(effort));
+  expect(args).toContain("read-only");
+  expect(agy.capabilities.supportedEfforts).not.toContain(effort);
+});
+
+it("keeps Codex public phase markers on exec message boundaries",()=>{
+  const decoder=codex.decoder(turn);
+  for(const phase of ["commentary","final_answer",undefined]) {
+    const events=decoder.parse({type:"item.completed",item:{type:"agent_message",phase,text:"public"}});
+    expect(events).toEqual([{kind:"text_delta",text:"public",...(phase==="commentary"?{phase}:{})},{kind:"message_break",phase:phase??"codex_unspecified"}]);
+  }
+});
+
+it("only treats explicit engine compaction signals as live context work",()=>{
+  const c=codex.decoder(turn),a=claude.decoder(turn);
+  expect(c.parse({type:"item.started",item:{type:"context_compaction"}})).toContainEqual({kind:"context_compaction",active:true});
+  expect(c.parse({type:"item.completed",item:{type:"context_compaction"}})).toContainEqual({kind:"context_compaction",active:false});
+  expect(a.parse({type:"system",subtype:"status",status:"compacting"})).toContainEqual({kind:"context_compaction",active:true});
+  expect(a.parse({type:"system",subtype:"compact_boundary"})).toContainEqual({kind:"context_compaction",active:false});
+  expect(a.parse({type:"system",subtype:"status",status:null})).toContainEqual({kind:"context_compaction",active:false});
+  expect(a.parse({type:"system",subtype:"status",status:"other"})).toEqual([]);
 });

@@ -1,3 +1,4 @@
+import { installIsland } from "./island.ts";
 import { createAppIcon, installTray } from "./tray.ts";
 import { app, BrowserWindow, clipboard, dialog, Menu, shell, type MenuItemConstructorOptions } from "electron";
 import { existsSync } from "node:fs";
@@ -93,6 +94,7 @@ async function start() {
   });
   window = new BrowserWindow({width:1280, height:860, autoHideMenuBar:true, icon: createAppIcon(), webPreferences:{
     sandbox:true, contextIsolation:true, nodeIntegration:false, webviewTag:false,
+    preload:join(appPath,"dist","main-preload.cjs"),
   }});
   window.on("closed", () => { window = null; });
   const openExternal = (url:string) => { void shell.openExternal(url).catch(console.error); };
@@ -191,7 +193,9 @@ async function start() {
       Menu.buildFromTemplate(items).popup({ window });
     }
   });
-  disposeTray = installTray(window,origin,token,() => app.quit(),() => quitting,isZh);
+  const tray=installTray(window,origin,token,() => app.quit(),() => quitting,isZh);
+  const island=installIsland(window,origin,root,join(appPath,"dist"),wake);
+  disposeTray=()=>{island();tray();};
   await window.loadURL(origin);
   if (wakePending && !quitting) wake();
 }

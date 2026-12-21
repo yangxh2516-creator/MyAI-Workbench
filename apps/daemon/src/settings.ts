@@ -1,12 +1,20 @@
+import { codexHome } from "./codex-home.ts";
 import { readFileSync, renameSync, writeFileSync, unlinkSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { CustomAgentSchema, AgentPersonaSchema, AgentIdSchema, AgentSettingsPatchSchema, GlobalSettingsSchema, type ApiRequest } from "@myai/shared/contracts";
+import { mentionAlias } from "@myai/shared/mentions";
+import { CodexAuthConfigSchema, CustomAgentSchema, AgentPersonaSchema, AgentIdSchema, AgentSettingsPatchSchema, GlobalSettingsSchema, type ApiRequest, type CodexAuthConfig } from "@myai/shared/contracts";
 import type { AgentConfig, Config } from "./config.ts";
 import { envCredential } from "./models.ts";
+import { protectKey, unprotectKey } from "./secretProtection.ts";
 
-const secrets = z.strictObject({agents:z.record(AgentIdSchema,z.strictObject({apiKey:z.string().min(1),baseUrlOrigin:z.string()}))});
+type Credential = { source:"env"|"none"|"secret"|"cli"; key?:string; storage?:"plain"|"dpapi"|"locked" };
+const storedKey = z.union([
+  z.strictObject({ apiKey:z.string().min(1), baseUrlOrigin:z.string() }),
+  z.strictObject({ dpapiV1:z.string(), baseUrlOrigin:z.string() }),
+]);
+const secrets = z.strictObject({agents:z.record(AgentIdSchema,storedKey)});
 const trustRecords = z.strictObject({agents:z.record(AgentIdSchema,z.string())});
 
 export function endpointIdentity(agent: AgentConfig) {
@@ -17,10 +25,11 @@ export function endpointIdentity(agent: AgentConfig) {
   if (t.kind === "ssh") address = [t.target,t.remoteScript];
   if (t.kind === "local") {
     const names = agent.driver === "claude" ? ["ANTHROPIC_BASE_URL","ANTHROPIC_VERTEX_BASE_URL","ANTHROPIC_BEDROCK_BASE_URL","CLAUDE_CODE_USE_BEDROCK","CLAUDE_CODE_USE_VERTEX","CLAUDE_CODE_USE_FOUNDRY","ANTHROPIC_FOUNDRY_BASE_URL"]
-      : agent.driver === "codex" ? ["OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_HOME"]
+      : agent.driver === "codex" ? ["OPENAI_BASE_URL","OPENAI_API_BASE"]
       : ["GOOGLE_GEMINI_BASE_URL","GOOGLE_VERTEX_BASE_URL","GOOGLE_GENAI_USE_VERTEXAI","CLOUD_ML_API_ENDPOINT"];
     address = names.flatMap(name => process.env[name] ? [name + "=" + process.env[name]] : []);
   }
+  if (t.kind === "local" && agent.driver === "codex") address.push("CODEX_HOME=" + codexHome());
   const fingerprint = createHash("sha256").update(JSON.stringify([agent.driver,t.kind,address,command])).digest("hex");
   // CLI environment URLs can include credentials. Keep them in the digest, never echo them to the web client.
   const display = t.kind === "local" ? address.map(entry => {
@@ -32,6 +41,8 @@ export function endpointIdentity(agent: AgentConfig) {
   return { fingerprint, label:[agent.driver,t.kind,...display,...command].join(" · ") };
 }
 const personas = z.strictObject({agents:z.record(AgentIdSchema,AgentPersonaSchema)});
+// Keep the existing strict agent-settings file readable on rollback.
+const mentionHistory = z.strictObject({ agents: z.record(AgentIdSchema, z.array(z.string()).max(3)) });
 const overrides = z.strictObject({agents:z.record(AgentIdSchema,AgentSettingsPatchSchema)});
 
 const customList = z.array(CustomAgentSchema);
@@ -60,25 +71,91 @@ export class AgentSettings {
   constructor(private readonly config:Config) {}
   private path(name:string) { return join(this.config.dataDir,name); }
   private origin(agent:AgentConfig) {
-    if (agent.transport.kind !== "api") throw new Error("仅 API 引擎使用密钥");
-    return new URL(agent.transport.baseUrl).origin;
+    if (agent.transport.kind === "api") return new URL(agent.transport.baseUrl).origin;
+    if (agent.transport.kind === "local" && agent.driver === "codex") {
+      const base = process.env.OPENAI_BASE_URL || process.env.OPENAI_API_BASE;
+      if (base && URL.canParse(base) && /^https?:/i.test(base)) return "codex-api://" + new URL(base).host;
+      return "codex-api://api.openai.com";
+    }
+    throw new Error("仅 API 引擎或本地 Codex 引擎支持保存密钥");
   }
-  credential(id:string) {
-    const agent = this.config.agents[id];
-    if (agent.transport.kind !== "api") return {source:"cli" as const};
+  // Health polling must not start PowerShell for every refresh. Invalidate on replacement or removal.
+  private readonly unlocked = new Map<string,{origin:string; cipher:string; key?:string}>();
+  private readStoredSecret(id:string, agent:AgentConfig):Credential {
     const entries = load(this.path("secrets.json"),secrets).agents;
     const stored = Object.hasOwn(entries,id) ? entries[id] : undefined;
-    if (stored) return stored.baseUrlOrigin === this.origin(agent) ? {key:stored.apiKey,source:"secret" as const} : {source:"none" as const};
-    const key = envCredential(agent);
-    return {key, source:key ? "env" as const : "none" as const};
+    const origin = this.origin(agent);
+    const hit = this.unlocked.get(id);
+    if (hit && stored && "dpapiV1" in stored && hit.origin === origin && stored.baseUrlOrigin === origin && hit.cipher === stored.dpapiV1) {
+      return hit.key ? {source:"secret",key:hit.key,storage:"dpapi"} : {source:"secret",storage:"locked"};
+    }
+    this.unlocked.delete(id);
+    if (stored) {
+      if (stored.baseUrlOrigin !== origin) return {source:"none"};
+      if ("apiKey" in stored) return {key:stored.apiKey,source:"secret",storage:"plain"};
+      const cipher = stored.dpapiV1;
+      try {
+        const key = unprotectKey(id,origin,cipher);
+        this.unlocked.set(id,{origin,cipher,key});
+        return {key,source:"secret",storage:"dpapi"};
+      } catch {
+        this.unlocked.set(id,{origin,cipher});
+        return {source:"secret",storage:"locked"};
+      }
+    }
+    if (agent.transport.kind === "api") {
+      const key = envCredential(agent);
+      return {key, source:key ? "env" as const : "none" as const};
+    }
+    return {source:"none" as const};
+  }
+  credential(id:string):Credential {
+    const agent = this.config.agents[id];
+    if (agent.transport.kind !== "api") return {source:"cli" as const};
+    return this.readStoredSecret(id, agent);
+  }
+  codexApiCredential(id:string):Credential {
+    const agent = this.config.agents[id];
+    if (!agent || agent.transport.kind !== "local" || agent.driver !== "codex") return {source:"none"};
+    return this.readStoredSecret(id, agent);
+  }
+  codexApiKey(id:string) {
+    const cred = this.codexApiCredential(id);
+    if (cred.storage === "locked") throw new Error("无法解锁 Codex API 密钥，请使用原 Windows 账户重启或重新保存密钥。");
+    return cred.key;
+  }
+  codexAuth(id:string):CodexAuthConfig {
+    const agent = this.config.agents[id];
+    if (!agent || agent.transport.kind !== "local" || agent.driver !== "codex") {
+      return CodexAuthConfigSchema.parse({});
+    }
+    const entries = load(this.path("agent-settings.json"), overrides).agents;
+    const saved = Object.hasOwn(entries, id) ? entries[id]?.codexAuth : undefined;
+    return CodexAuthConfigSchema.parse(saved ?? {});
+  }
+  apiKey(id:string) {
+    const cred = this.credential(id);
+    if (cred.storage === "locked") throw new Error("无法解锁密钥，请使用原 Windows 账户重启或重新保存密钥。");
+    return cred.key;
   }
   setSecret(id:string,key?:string) {
     const origin = this.origin(this.config.agents[id]);
     const path = this.path("secrets.json");
-    const data = load(path,secrets);
-    if (key) data.agents[id] = {apiKey:key,baseUrlOrigin:origin};
-    else delete data.agents[id];
-    save(path,data);
+    const previous = load(path,secrets);
+    if (!key && !Object.hasOwn(previous.agents,id)) return;
+    const agents = {...previous.agents};
+    if (!key) delete agents[id];
+    else if (process.platform === "win32") agents[id] = {dpapiV1:protectKey(id,origin,key),baseUrlOrigin:origin};
+    else agents[id] = {apiKey:key,baseUrlOrigin:origin};
+    save(path,{agents});
+    this.unlocked.delete(id);
+    const saved = agents[id];
+    if (saved && "dpapiV1" in saved) this.unlocked.set(id,{origin,cipher:saved.dpapiV1,key});
+    // Used only inside the same synchronous registry transaction. Never persist an env fallback.
+    return () => {
+      save(path,previous);
+      this.unlocked.delete(id);
+    };
   }
   persona(id:string) {
     const entries = load(this.path("agent-personas.json"),personas).agents;
@@ -122,7 +199,23 @@ export class AgentSettings {
     }
     save(path,data);
   }
+  private histories?: z.infer<typeof mentionHistory>;
+  private history() {
+    return this.histories ??= load(this.path("mention-history.json"), mentionHistory);
+  }
+  previousNames(id: string): readonly string[] {
+    const { agents } = this.history();
+    return Object.hasOwn(agents, id) ? agents[id] : [];
+  }
+  private saveNames(id: string, names: string[]) {
+    const agents = { ...this.history().agents };
+    if (names.length) agents[id] = names;
+    else delete agents[id];
+    save(this.path("mention-history.json"), { agents });
+    this.histories = { agents };
+  }
   clearOverrides(id:string) {
+    if (this.previousNames(id).length) this.saveNames(id, []);
     this.setTrust(id,null);
     const path = this.path("agent-settings.json");
     const data = load(path,overrides);
@@ -145,18 +238,37 @@ export class AgentSettings {
       if (Object.hasOwn(this.config.agents,id)) this.apply(id,patch);
     }
   }
-  update({agent_id,trustFingerprint,...patch}:ApiRequest<"updateAgent">) {
+  update({agent_id,trustFingerprint,resumeCodexApi:_resume,...patch}:ApiRequest<"updateAgent">) {
     if (trustFingerprint !== undefined) this.setTrust(agent_id,trustFingerprint);
     if (!Object.keys(patch).length) return;
     const path = this.path("agent-settings.json");
     const data = load(path,overrides);
-    data.agents[agent_id] = {...data.agents[agent_id],...patch};
+    if (patch.label !== undefined) {
+      const old = mentionAlias(this.config.agents[agent_id].label);
+      const next = mentionAlias(patch.label);
+      const previous = this.previousNames(agent_id);
+      if (old !== next && (old || previous.length)) {
+        const names = [...new Set([...(old ? [old] : []), ...previous])]
+          .filter(name => name !== agent_id && name !== next).slice(0, 3);
+        if (names.length || previous.length) this.saveNames(agent_id, names);
+      }
+    }
+    const mergedCodexAuth = patch.codexAuth
+      ? CodexAuthConfigSchema.parse({ ...data.agents[agent_id]?.codexAuth, ...patch.codexAuth })
+      : data.agents[agent_id]?.codexAuth;
+    data.agents[agent_id] = {
+      ...data.agents[agent_id],
+      ...patch,
+      ...(mergedCodexAuth !== undefined ? { codexAuth: mergedCodexAuth } : {}),
+    };
     save(path,data);
     this.apply(agent_id,patch);
+    if (patch.command !== undefined) this.trust(agent_id);
   }
   private apply(id:string, patch:Omit<ApiRequest<"updateAgent">,"agent_id">) {
     const agent = this.config.agents[id];
     if (patch.label !== undefined) agent.label = patch.label;
+    if (patch.command !== undefined && agent.transport.kind === "local") agent.command = patch.command;
     if (patch.allowWorkspaceFiles !== undefined) agent.allowWorkspaceFiles = patch.allowWorkspaceFiles;
     if (patch.allowClientPlugins !== undefined) agent.allowClientPlugins = patch.allowClientPlugins;
     if (patch.allowAutoParticipate !== undefined) agent.allowAutoParticipate = patch.allowAutoParticipate;

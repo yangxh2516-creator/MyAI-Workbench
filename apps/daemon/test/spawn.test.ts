@@ -16,17 +16,45 @@ class TestDriver extends CodexDriver {
   constructor(private readonly script: string) { super(process.execPath); }
   override invocation(t: TurnInput) { return { file: process.execPath, args: ["-e", this.script], stdin:t.prompt, cwd:t.cwd }; }
 }
-it("retains non-JSON raw lines, gates early stop until turn.started and releases the child", async () => {
+it("retains non-JSON raw lines and releases the child", async () => {
   const driver = new TestDriver('console.log("noise"); console.log(\'{"type":"turn.started"}\'); setInterval(()=>{},1000)');
   const stream = driver.runTurn(turn);
   expect((await stream.next()).value).toEqual({kind:"raw",text:"noise"});
   expect(driver.isTurnReady(turn.runId)).toBe(false);
-  await driver.stopTurn(turn.runId);
   await stream.next();
   expect((await stream.next()).value).toEqual({kind:"turn_started"});
   expect(driver.isTurnReady(turn.runId)).toBe(true);
   await stream.return(undefined);
   expect(driver.isTurnReady(turn.runId)).toBe(false);
+});
+it("stops a local CLI that hangs before its first ready frame", async () => {
+  const driver = new TestDriver('console.log("booting"); setInterval(()=>{},1000)');
+  const stream = driver.runTurn(turn);
+  expect((await stream.next()).value).toEqual({kind:"raw",text:"booting"});
+  expect(driver.isTurnReady(turn.runId)).toBe(false);
+  await driver.stopTurn(turn.runId);
+  const events = [];
+  for (let r = await stream.next(); !r.done; r = await stream.next()) events.push(r.value);
+  expect(events.some(e => e.kind === "turn_started")).toBe(false);
+  expect(driver.isTurnReady(turn.runId)).toBe(false);
+});
+it("honours a stop requested before the turn registered", async () => {
+  const driver = new TestDriver('console.log(\'{"type":"turn.started"}\'); setInterval(()=>{},1000)');
+  await driver.stopTurn("early");
+  const events = [];
+  for await (const e of driver.runTurn({...turn, runId:"early"})) events.push(e);
+  expect(events).toEqual([]);
+  expect((driver as unknown as { pendingStops: Set<string> }).pendingStops.size).toBe(0);
+});
+it("honours a stop that lands between mkdir and process registration", async () => {
+  const driver = new TestDriver('console.log(\'{"type":"turn.started"}\'); setInterval(()=>{},1000)');
+  const stream = driver.runTurn({...turn, runId:"gap"});
+  const first = stream.next(); // runs until the mkdir await, before the active entry exists
+  await driver.stopTurn("gap");
+  const events = [];
+  for (let r = await first; !r.done; r = await stream.next()) events.push(r.value);
+  expect(events.some(e => e.kind === "turn_started")).toBe(false);
+  expect((driver as unknown as { pendingStops: Set<string> }).pendingStops.size).toBe(0);
 });
 it("maps diagnostic permissions, exits and missing terminal frames", async () => {
   const collect = async (script: string) => {
@@ -60,6 +88,12 @@ it("terminates a silent CLI even before its first complete frame",async () => {
   driver.idleTimeoutMs = 200;
   await expect(driver.runTurn(turn).next()).rejects.toThrow(/无输出超时.*200/);
   expect(driver.isTurnReady(turn.runId)).toBe(false);
+});
+
+it("disables the no-output watchdog by default so long silent tool calls are not killed",async () => {
+  const driver = new TestDriver('setTimeout(()=>{console.log(JSON.stringify({type:"turn.completed"}))},600)');
+  expect(driver.idleTimeoutMs).toBe(0);
+  for await (const _ of driver.runTurn(turn)) { /* drain */ }
 });
 
 it.each(["stdout","stderr"])("resets the idle timeout on partial bytes from %s",async pipe => {

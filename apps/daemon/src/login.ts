@@ -1,3 +1,4 @@
+import { codexEnv } from "./codex-home.ts";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import type { Config } from "./config.ts";
@@ -28,13 +29,19 @@ export class LoginWindows {
     this.locks.set(lockKey, Date.now() + (mode === "interactive" ? 3000 : 60000));
     try {
       let child;
+      const base = childEnv(apiKeyEnvs(this.config));
+      const env = agent.driver === "codex" ? codexEnv(base) : base;
       if (process.platform === "darwin") {
         const posixQuote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
         const logoutCall = switchCodex ? localCommand(agent.command, ["logout"]) : null;
         const primaryCmd = [call.file, ...call.args].map(posixQuote).join(" ");
-        const shellLine = switchCodex && logoutCall
+        const commandLine = switchCodex && logoutCall
           ? `${[logoutCall.file, ...logoutCall.args].map(posixQuote).join(" ")} && ${primaryCmd}`
           : primaryCmd;
+        // Terminal.app does not inherit osascript's environment.
+        const shellLine = agent.driver === "codex"
+          ? `(unset CODEX_SQLITE_HOME CODEX_THREAD_ID && export CODEX_HOME=${posixQuote(env.CODEX_HOME!)} && ${commandLine})`
+          : commandLine;
         const appleScript = [
           "on run argv",
           "  tell application \"Terminal\"",
@@ -44,7 +51,7 @@ export class LoginWindows {
           "end run",
         ].join("\n");
         child = this.launch("osascript", ["-e", appleScript, "--", shellLine], {
-          shell: false, env: childEnv(apiKeyEnvs(this.config)), stdio: "ignore",
+          shell: false, env, stdio: "ignore",
         });
       } else {
         const quoteCmd = (arg: string) => (/\s/.test(arg) ? `"${arg}"` : arg);
@@ -53,7 +60,7 @@ export class LoginWindows {
           ? ["/d","/s","/c","start","","cmd.exe","/k", `${[logoutCall.file, ...logoutCall.args].map(quoteCmd).join(" ")} && ${[call.file, ...call.args].map(quoteCmd).join(" ")}`]
           : ["/d","/s","/c","start","",call.file,...call.args];
         child = this.launch("cmd.exe",cmdArgs,{
-          shell:false,env:childEnv(apiKeyEnvs(this.config)),stdio:"ignore",windowsHide:true,
+          shell:false,env,stdio:"ignore",windowsHide:true,
         });
       }
       const [code] = await once(child,"exit");

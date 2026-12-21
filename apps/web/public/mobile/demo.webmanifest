@@ -1,0 +1,10 @@
+{
+  "name":"MyAI 手机只读演示","short_name":"MyAI 演示","lang":"zh-CN",
+  "start_url":"./index.html","scope":"./","display":"standalone",
+  "background_color":"#131415","theme_color":"#131415",
+  "icons":[
+    {"src":"./icon-192.png","type":"image/png","sizes":"192x192"},
+    {"src":"./icon-512.png","type":"image/png","sizes":"512x512"},
+    {"src":"./icon.svg","type":"image/svg+xml","sizes":"any"}
+  ]
+}

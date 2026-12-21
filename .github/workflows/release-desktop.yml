@@ -2,6 +2,11 @@ name: Build Desktop Packages
 
 on:
   workflow_dispatch:
+    inputs:
+      draft_tag:
+        description: "Optional existing draft release tag (build that tag and upload directly)"
+        type: string
+        required: false
   push:
     tags:
       - "v*"
@@ -9,8 +14,13 @@ on:
 jobs:
   build-mac:
     runs-on: macos-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.draft_tag && format('refs/tags/{0}', inputs.draft_tag) || github.ref }}
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -22,25 +32,62 @@ jobs:
       - run: pnpm build
       - run: pnpm --filter @myai/desktop run package:mac
       - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag' && !inputs.draft_tag
         with:
           name: MyAI-macOS-arm64
           path: release/MyAI-darwin-*.zip
+      - name: Upload verified package to an existing draft
+        if: github.ref_type == 'tag' || inputs.draft_tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.draft_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          file=release/MyAI-darwin-arm64.zip
+          git rev-parse HEAD
+          node -e "console.log(require('crypto').createHash('sha256').update(require('fs').readFileSync(process.argv[1])).digest('hex'))" "$file"
+          gh release upload "$TAG" "$file"
 
   build-win:
-    runs-on: windows-latest
+    runs-on: windows-2022
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.draft_tag && format('refs/tags/{0}', inputs.draft_tag) || github.ref }}
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "26"
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm test
+      - run: pnpm --filter @myai/shared --filter @myai/web --filter @myai/desktop test
+      # Isolate Windows DPAPI subprocesses from concurrent web tests.
+      - run: pnpm --filter @myai/daemon test --testTimeout=30000 --maxWorkers=2 --minWorkers=1
       - run: pnpm build
       - run: pnpm --filter @myai/desktop run package:win
       - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag' && !inputs.draft_tag
         with:
           name: MyAI-Windows-x64
           path: release/MyAI-win32-*.zip
+      - name: Upload verified package to an existing draft
+        if: github.ref_type == 'tag' || inputs.draft_tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.draft_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          file=release/MyAI-win32-x64.zip
+          git rev-parse HEAD
+          node -e "console.log(require('crypto').createHash('sha256').update(require('fs').readFileSync(process.argv[1])).digest('hex'))" "$file"
+          gh release upload "$TAG" "$file"

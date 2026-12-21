@@ -321,9 +321,11 @@ export function AddEngineForm({ busy, initialPreset, onSubmit, onCancel }: AddEn
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder={t.apiKeyPlaceholder}
+                  aria-describedby="new-key-storage"
                   autoComplete="off"
                   className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[12px] outline-none focus:border-[var(--accent-primary)]"
                 />
+                <p id="new-key-storage" className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">{t.keyStorageHelp}</p>
               </div>
             </>
           ) : isClaudeSsh ? (

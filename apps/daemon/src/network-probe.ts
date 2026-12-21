@@ -14,10 +14,12 @@ interface TargetEndpoint {
   port: number;
 }
 
-interface ProxyConfig {
+export interface ProxyConfig {
   kind: "http" | "socks";
   host: string;
   port: number;
+  tls?: boolean;
+  authHeader?: string;
 }
 
 const PROBE_TIMEOUT_MS = 2500;
@@ -93,10 +95,15 @@ function parseProxySpec(raw: string, scheme: "http:" | "https:"): ProxyConfig | 
   const withScheme = selected.includes("://") ? selected : "http://" + selected;
   try {
     const u = new URL(withScheme);
-    const port = u.port ? Number(u.port) : u.protocol.startsWith("socks") ? 1080 : 80;
-    if (!u.hostname || !Number.isFinite(port) || port <= 0) return null;
     const kind = u.protocol.startsWith("socks") ? "socks" : "http";
-    return { kind, host: u.hostname, port };
+    const isHttpsProxy = u.protocol === "https:";
+    const port = u.port ? Number(u.port) : kind === "socks" ? 1080 : isHttpsProxy ? 443 : 80;
+    if (!u.hostname || !Number.isFinite(port) || port <= 0) return null;
+    const authHeader =
+      kind === "http" && (u.username || u.password)
+        ? `Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString("base64")}`
+        : undefined;
+    return { kind, host: u.hostname, port, ...(isHttpsProxy ? { tls: true } : {}), ...(authHeader ? { authHeader } : {}) };
   } catch {
     return null;
   }
@@ -136,7 +143,7 @@ function readWindowsSystemProxy(): Promise<{ enable: boolean; server: string; ov
   });
 }
 
-async function resolveProxyFor(target: TargetEndpoint): Promise<ProxyConfig | null> {
+export async function resolveProxyFor(target: TargetEndpoint): Promise<ProxyConfig | null> {
   const noProxy = process.env.NO_PROXY || process.env.no_proxy || "";
   if (noProxy && matchesBypass(target.host, noProxy)) return null;
 
@@ -177,7 +184,7 @@ function probeDirect(target: TargetEndpoint, timeoutMs: number): Promise<boolean
   });
 }
 
-function probeViaHttpProxy(proxy: ProxyConfig, target: TargetEndpoint, timeoutMs: number): Promise<boolean> {
+export function probeViaHttpProxy(proxy: ProxyConfig, target: TargetEndpoint, timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
     let buf = "";
@@ -188,9 +195,15 @@ function probeViaHttpProxy(proxy: ProxyConfig, target: TargetEndpoint, timeoutMs
       try { socket.destroy(); } catch { /* ignore */ }
       resolve(ok);
     };
-    const socket = net.connect({ host: proxy.host, port: proxy.port }, () => {
-      socket.write(`CONNECT ${target.host}:${target.port} HTTP/1.1\r\nHost: ${target.host}:${target.port}\r\n\r\n`);
-    });
+    const hostClean = proxy.host.replace(/^\[|\]$/g, "");
+    const proxyServername = net.isIP(hostClean) ? undefined : hostClean;
+    const writeConnect = () => {
+      const authLine = proxy.authHeader ? `Proxy-Authorization: ${proxy.authHeader}\r\n` : "";
+      socket.write(`CONNECT ${target.host}:${target.port} HTTP/1.1\r\nHost: ${target.host}:${target.port}\r\n${authLine}\r\n`);
+    };
+    const socket: net.Socket = proxy.tls
+      ? tls.connect({ host: proxy.host, port: proxy.port, ...(proxyServername ? { servername: proxyServername } : {}) }, writeConnect)
+      : net.connect({ host: proxy.host, port: proxy.port }, writeConnect);
     const timer = setTimeout(() => done(false), timeoutMs);
     timer.unref?.();
     socket.on("data", (chunk: Buffer) => {

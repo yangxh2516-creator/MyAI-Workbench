@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import type { spawn } from "node:child_process";
 import { expect,it,vi } from "vitest";
 import { loadConfig } from "../src/config.ts";
+import { codexHome } from "../src/codex-home.ts";
 import { LoginWindows } from "../src/login.ts";
 
 it.runIf(process.platform === "win32")("keeps a Program Files (x86) executable in one login argument", async () => {
@@ -15,7 +16,7 @@ it.runIf(process.platform === "win32")("keeps a Program Files (x86) executable i
   child.emit("exit", 0);
   await opening;
   expect(launch).toHaveBeenCalledWith("cmd.exe", ["/d", "/s", "/c", "start", "", file, "login"],
-    expect.objectContaining({ shell: false }));
+    expect.objectContaining({ shell: false, env: expect.objectContaining({ CODEX_HOME: codexHome() }) }));
 });
 
 it.runIf(process.platform === "win32")("launches fixed arguments once per agent during cooldown",async () => {

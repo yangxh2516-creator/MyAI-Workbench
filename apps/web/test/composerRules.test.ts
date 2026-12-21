@@ -1,17 +1,22 @@
 import { describe, expect, it } from "vitest";
 import type { AgentHealth, AgentId, AgentInfo, ModelOption } from "../src/lib/api.ts";
 import {
+  appendDroppedFilePaths,
   canSelectModel,
   canStopRunNow,
   computeModelOptions,
   computeSupportedEfforts,
   extractMainMentions,
+  formatDroppedFilePath,
+  isUnsupportedExtractError,
   mainMentionNames,
   findBlockedMainTargets,
   isWriteDisabledForTargets,
   resolveComposerTargets,
   resolveDefaultRoom,
+  resolveLocalFilePath,
   shouldAutoOpenBoard,
+  shouldPreferPastedText,
 } from "../src/lib/composerRules.ts";
 
 const makeAgent = (
@@ -40,6 +45,18 @@ const AGENTS: AgentInfo[] = [
 ];
 
 describe("composerRules", () => {
+  it("uses server-verified aliases for explicit targets without falling back to a pinned or implicit chat turn", () => {
+    const agents = [...AGENTS.slice(0,2), {...AGENTS[2], label:"哈基咪", mention_aliases:["哈基咪","antigravity","旧昵称"]}];
+    const targets = (text: string) => resolveComposerTargets({isMain:true,blindMode:false,blindTargets:[],soloAgent:null,
+      text,agents,workMode:"chat"}).map(a => a.agent_id);
+    expect(targets("@哈基咪，@旧昵称 @ANTIGRAVITY")).toEqual(["gemini"]);
+    expect(targets("@陌生人 请看")).toEqual([]);
+    expect(targets("@哈基咪" + "未分隔的正文".repeat(8))).toEqual([]);
+    agents[2].mention_aliases = [];
+    expect(targets("@哈基咪，请看")).toEqual([]);
+    expect(targets("@gemini 请看")).toEqual(["gemini"]);
+  });
+
   it("extracts @mentions while ignoring fenced and inline code and expanding @all", () => {
     const text = "```\n@claude\n```\n请 `@codex` 看一下，然后 @gemini 处理";
     expect(extractMainMentions(text, ["claude", "codex", "gemini"])).toEqual(["gemini"]);
@@ -131,7 +148,8 @@ describe("composerRules", () => {
 
   it("gates stop button on queued vs starting vs running + canStopMidTurn", () => {
     expect(canStopRunNow("queued", false)).toBe(true);
-    expect(canStopRunNow("starting", true)).toBe(false);
+    expect(canStopRunNow("starting", true)).toBe(true);
+    expect(canStopRunNow("starting", false)).toBe(false);
     expect(canStopRunNow("running", true)).toBe(true);
     expect(canStopRunNow("running", false)).toBe(false);
     expect(canStopRunNow("completed", true)).toBe(false);
@@ -240,4 +258,39 @@ it("distinguishes valid non-member names from prose, reserved IDs and code", () 
   const code = ["~~~ts", "@retired", "~~~", "`@other`"].join("\n");
   expect(mainMentionNames(code).size).toBe(0);
   expect(targets(code)).toEqual(AGENTS);
+});
+
+it("prefers pasted plain text over synthetic Office/PPT clipboard images while preserving screenshots and real files", () => {
+  // PowerPoint/Excel/Word copy: both plain text and synthetic image.png
+  expect(shouldPreferPastedText("幻灯片标题\n正文要点", [{ name: "image.png", type: "image/png" }])).toBe(true);
+  expect(shouldPreferPastedText("表格单元格", [{ name: "", type: "image/png" }])).toBe(true);
+  // Screenshot or pure image copy: no plain text
+  expect(shouldPreferPastedText("", [{ name: "image.png", type: "image/png" }])).toBe(false);
+  expect(shouldPreferPastedText("   \n ", [{ name: "image.png", type: "image/png" }])).toBe(false);
+  // Real named image or non-image document copied from Explorer
+  expect(shouldPreferPastedText("photo.png", [{ name: "photo.png", type: "image/png" }])).toBe(false);
+  expect(shouldPreferPastedText("report.pdf", [{ name: "report.pdf", type: "application/pdf" }])).toBe(false);
+  expect(
+    shouldPreferPastedText("text", [
+      { name: "image.png", type: "image/png" },
+      { name: "slides.pptx", type: "application/vnd.openxmlformats-officedocument.presentationml.presentation" },
+    ]),
+  ).toBe(false);
+});
+
+it("formats and appends local file paths via desktop bridge for oversized or unsupported files", () => {
+  const file = new File(["big"], "dataset.zip", { type: "application/zip" });
+  expect(resolveLocalFilePath(file, { getPathForFile: () => "F:\\New folder\\dataset.zip" })).toBe("F:\\New folder\\dataset.zip");
+  expect(resolveLocalFilePath(file, { getPathForFile: () => { throw new Error("nope"); } })).toBeNull();
+  expect(formatDroppedFilePath("F:\\data\\big.bin")).toBe("F:\\data\\big.bin");
+  expect(formatDroppedFilePath("F:\\New folder\\big file.pdf")).toBe('"F:\\New folder\\big file.pdf"');
+  expect(appendDroppedFilePaths("", ["F:\\New folder\\a.zip", "F:\\b.csv", "F:\\New folder\\a.zip"])).toBe(
+    '"F:\\New folder\\a.zip"\nF:\\b.csv',
+  );
+  expect(appendDroppedFilePaths("请分析这个文件", ["F:\\New folder\\a.zip"])).toBe(
+    '请分析这个文件\n"F:\\New folder\\a.zip"',
+  );
+  expect(isUnsupportedExtractError("暂不支持该文件格式（.zip）")).toBe(true);
+  expect(isUnsupportedExtractError("文档中未提取到有效文字内容")).toBe(true);
+  expect(isUnsupportedExtractError("网络超时")).toBe(false);
 });

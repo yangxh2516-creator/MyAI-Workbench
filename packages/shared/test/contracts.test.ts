@@ -9,6 +9,11 @@ import {
 } from "../src/contracts.ts";
 
 const key = { work_id: "w" };
+const aiSelection = {...key,room:"main",agent_id:"codex",include_board:false,include_plan:false,revision:"a".repeat(64)};
+const digest = "b".repeat(64);
+const noteKey={...key,room:"main",note_id:"c987c9f4-262f-4d50-a724-1170352e6950",revision:1};
+const note={...noteKey,category:"decision",content:"决定",reason:"原因",source_msg_id:1} as const;
+const noteRow={...note,source_status:"available",created_at:1,updated_at:1} as const;
 const item = { ...key, item_id: "b" };
 const location = { ...key, room: "main", agent_id: "claude" };
 const work = { work_mode:"standard", members: ["claude"], id: "w", title: "讨论", root_path: null, rigor_level: "L1", language_mode: "auto", board_version: 0, created_at: 1, updated_at: 1 };
@@ -58,7 +63,13 @@ const review = {id:"r",work_id:"A",source_run_id:null,source_msg_id:1,author_age
   focus_notes:"",target_ref:null,changed_files_json:"[]",env_check_status:"unverified",env_check_detail:"",env_checked_head:null,env_worktree_clean:null,
   verdict:"pending",verdict_summary:"",same_vendor_warning:false,evidence_json:"[]",history_json:"[]",retract_reason:null,retracted_by:null,retracted_at:null,created_at:0,updated_at:0};
 const sampleLocalCommand = process.platform === "win32" ? "C:/bin/claude.exe" : "/usr/local/bin/claude";
+const idleReader={addresses:[],tls_dir:"home",certificate:null,problem:null,origin:null,address:null,invite:null,devices:[]};
 const examples: Record<ApiOperation, [object, unknown]> = {
+  phoneStatus:[{},idleReader],
+  phoneInvite:[{...key,address:"192.168.1.10",port:8443,roundtable:false,quota:false},
+    {status:idleReader,link:"https://192.168.1.10:8443/#pair=example"}],
+  phoneManage:[{id:"pending",action:"approve"},idleReader],
+  phoneStop:[{},idleReader],
   listReviews:[key,{reviews:[],current_head:null,pending_decisions:[]}],createReview:[{...key,source_msg_id:1,reviewer_agent_id:"codex"},review],
   retryReview:[{...key,review_id:"r"},review],amendReview:[{...key,review_id:"r",action:"retract",reason:"reason"},review],
   runReviewCheck:[{...key,review_id:"r",command:"git status --porcelain",confirmed:true},review],
@@ -91,10 +102,16 @@ const examples: Record<ApiOperation, [object, unknown]> = {
   activeRuns:[{},{active_count:2,write_count:1}],
   revealPath:[{path:"C:\\workspace\\demo",work_id:"w"},{revealed:"C:\\workspace\\demo"}],
   createDir:[{path:"C:\\workspace\\new-project"},{path:"C:\\workspace\\new-project",created:true}],
+  listRecovery:[key,[]],
+  checkRecovery:[{...key,run_id:"r",revision:0,decision:"checked"},
+    {run_id:"r",agent_id:"codex",room:"main",access_mode:"read",phase:"running",decision:"checked",revision:1,
+      started_at:1,interrupted_at:2,checked_at:3,trigger:null,reply:null,changes:null,has_snapshot:false,blind:false}],
+  dailyBrief:[{date:"2026-11-19"},{date:"2026-11-19",today:"2026-11-20",as_of:1,works:[]}],
   listInbox:[{},{items:[{id:"proposal:p1",kind:"proposal",work_id:"w",work_title:"Demo",room:"main",agent_id:"codex",title:"待审批黑板提案",detail:"保持绿灯",created_at:1}]}],
   getSettings:[{}, {...GlobalSettingsSchema.parse({}),uiTheme:"light",uiLanguage:"zh-CN",defaultRootPath:null,defaultRigorLevel:"L1",defaultLanguageMode:"auto",maxRelayHops:3,chatMaxResponders:2}],
   updateSettings:[{maxRelayHops:4},{...GlobalSettingsSchema.parse({}),uiTheme:"light",uiLanguage:"zh-CN",defaultRootPath:null,defaultRigorLevel:"L1",defaultLanguageMode:"auto",maxRelayHops:4,chatMaxResponders:2}],
   syncModels:[{agent_id:"gemini"},[]],
+  usageHistory:[{days:"7"},{as_of:1,total:{runs:0,reported_runs:0,complete_runs:0,cost_runs:0},days:[],works:[],agents:[],models:[]}],
   listModels:[{agent_id:"claude"},[]], usageSummary:[{},{global:[],work:null}],
   forkWork: [{ ...key, room: "main", upto_msg_id: 1 }, work],
   listFiles: [key, ["src/App.tsx"]],
@@ -109,9 +126,15 @@ const examples: Record<ApiOperation, [object, unknown]> = {
   retractMessage: [{ ...key, room: "codex", message_id: 1 }, { content_md: "讨论", deleted_count: 2 }],
   choose: [{ ...key, message_id: 1, choice_id: "a" }, message],
   quote: [{ ...key, source_msg_ids: [1, 2], targets: ["codex", "claude"] }, dispatch],
+  estimateHandoff: [aiSelection,{digest,model:null,destination:"CLI",messages:2,previous:false,characters:120,calls:1,board_items:0,steps:0}],
+  inspectHandoff: [{...aiSelection,digest,part:1},{content:"[human #1] 请按计划执行",total:1}],
+  generateHandoff: [{...aiSelection,digest,confirmed:true},{summary:"交接正文",calls:1,human_sources:[3],manual_only:[]}],
+  handoffProgress: [{...key,digest},{current:1,total:2}],
+  previewCompactRoom: [{ ...key, room: "main" }, { summary: "保留进度", revision: "a".repeat(64), compacted_count: 3 }],
   compactRoom: [{ ...key, room: "main", summary: "保留进度" }, { message, compacted_count: 3 }],
   setHumanQueue: [{ ...key, client_id: "win-1", pending: true }, null],
   captureScreenshot: [key, { cancelled: true }],
+  projectNotes:[{...key,room:"main"},[noteRow]],saveProjectNote:[note,noteRow],removeProjectNote:[noteKey,null],
   listBoard: [key, [board]], createBoardItem: [{ ...key, ...proposal }, board],
   updateBoardItem: [{ ...item, changes: { content: "修改" } }, board], deleteBoardItem: [item, null],
   reviewProposal: [{ ...item, decision: "confirm" }, board], reconsiderBoardItem: [item, board], draftBoard: [{ ...key, agent_id: "codex" }, run],
@@ -123,8 +146,28 @@ const examples: Record<ApiOperation, [object, unknown]> = {
   ledger: [key, {work, timeline: []}],
   listBlindGroups: [key, []],
   retryBlind: [{ ...key, run_id: "r" }, run],
+  editProof: [{...key,group_id:"g",index:0,override:"A"},null],
   publishBlind: [{ ...key, group_id: "g" }, null],
-  listRuns: [key, [run]],
+  listRuns: [key, { runs: [run], total: 1, has_more: false }],
+  planDrafts:[key,[{run_id:"r",agent_id:"codex",size:90,at:1,legacy:false}]],
+  resolvePlanProposal:[{...key,message_id:1,revision:1,decision:"approve"},{...key,revision:2,version:1,goal:"",steps:[],evidence:[],history:[]}],
+  planAttempt: [{...key,run_id:"r"},{trigger:null,started:null,queued:0,usage:{},error:null,snapshot:null,reviews:[]}],
+  taskPlan: [key, {...key,revision:0, version:0, goal:"",steps:[],evidence:[],history:[]}],
+  setChatChecks:[{...key,revision:1,previous:null,mode:"ready"},
+    {...key,revision:1,version:1,goal:"检查",steps:[],evidence:[],history:[],chat_checks:"ready"}],
+  startPlanExecution:[{...key,room:"main",agent_id:"codex",revision:1,request_id:"run",access_mode:"read",expected_root:null,confirmed:true,
+    stages:[{step_id:"s1",wait_for_review:true}]},{...key,revision:1,version:1,goal:"测试",steps:[],evidence:[],history:[]}],
+  stopPlanExecution:[{...key,execution_id:"exec"},{...key,revision:1,version:1,goal:"测试",steps:[],evidence:[],history:[]}],
+  controlPlanExecution:[{...key,control_id:"123e4567-e89b-42d3-a456-426614174001",action:"pause"},{...key,revision:1,version:1,goal:"测试",steps:[],evidence:[],history:[]}],
+  updateTaskPlan: [{...key,revision:1,request_id:"q",action:{kind:"archive"}},
+    {...key,revision:2,version:1,goal:"",steps:[],evidence:[],history:[{revision:2,version:1,at:1,action:{kind:"archive"}}]}],
+  draftResult:[{...key,run_id:run.id},{status:"completed",error:null,content:"draft"}],
+  respondCard:[{...key,message_id:1,answer:"try this"},message],
+  decisionReminder:[{...key,message_id:1,hidden:true},{...message,reminder_hidden:true}],
+  runInputs: [{ ...key, run_id: run.id }, { room_ids: [1], notes_ids: [], notes_room: null }],
+  sideQuestion: [{...key,room:"main",agent_id:"codex",question:"进度？",include_recent:true,history:[]},{answer:"准备中",context_count:1}],
+  steerRun: [{ ...key, room: "main", run_id: "r", request_id: "req", content_md: "补充" },
+    { ...message, steering: { run_id: "r", agent_id: "codex", status: "accepted" } }],
   stopRun: [{ ...key, run_id: "r" }, run],
   health: [{}, { agents: [{ agent_id: "claude", auth_status:"unknown", command_available: true, ssh_connected: true, files_reachable: false, capabilities }] }],
 };
@@ -147,7 +190,9 @@ it("validates distinct blind targets and read access", () => {
 it("validates capability fields and effort values", () => {
   expect(ProviderCapabilitiesSchema.parse(capabilities)).toEqual(capabilities);
   expect(ProviderCapabilitiesSchema.safeParse({ ...capabilities, supportedEfforts: ["low", "medium", "high", "xhigh", "max"] }).success).toBe(true);
-  expect(ProviderCapabilitiesSchema.safeParse({ ...capabilities, supportedEfforts: ["invalid"] }).success).toBe(false);
+  expect(ProviderCapabilitiesSchema.safeParse({ ...capabilities, supportedEfforts: ["future-v2"] }).success).toBe(true);
+  for (const bad of ["", "--flag", "two words", "x".repeat(65), 42])
+    expect(ProviderCapabilitiesSchema.safeParse({ ...capabilities, supportedEfforts: [bad] }).success).toBe(false);
 });
 it("validates the three discriminated WebSocket payloads", () => {
   const where = { ...key, room: "main", run_id: "r" };

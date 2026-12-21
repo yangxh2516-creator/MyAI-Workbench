@@ -28,6 +28,65 @@ describe("Phase 1 cross-room notes (solo <-> main) & isolation", () => {
     return { store, work, codex, claude, runner };
   }
 
+  it("isolates roadmap runs from private sessions, later messages and follow-up actions",async()=>{
+    const { store, work, codex, runner }=setup();
+    try {
+      const key={work_id:work.id,room:"codex",agent_id:"codex"};
+      const msg=(room:string,content_md:string)=>store.addMessage({work_id:work.id,room,sender_kind:"human",sender_id:"human",content_md});
+      const older=msg("main","用户希望长期离线使用，不能依赖云端");
+      const privateMsg=msg("codex","SOLO_HISTORY_EXCLUDED");
+      codex.enqueue({kind:"session_ref",ref:"private-session"},{kind:"text_delta",text:"old-answer"});
+      await runner.dispatch({...key,trigger_msg_id:privateMsg.id}).done;
+      const prior=store.getSession(key);
+      const initial=store.listMessages(work.id,"codex");
+      const job=runner.dispatch({...key,planPrompt:"[MyAI Plan] 请只给出计划",access_mode:"read",planScope:"project",includeCrossRoomNotes:true});
+      msg("main","AFTER_TRIGGER");
+      codex.enqueue({kind:"session_ref",ref:"not-for-reuse"},{kind:"text_delta",text:"draft\n\x60\x60\x60myai-action\n{\"blackboard_proposals\":[{\"column_kind\":\"goals\",\"content\":\"never save\"}]}\n\x60\x60\x60"});
+      const result=await job.done;
+      expect(result.run.status).toBe("completed");
+      const turn=codex.calls.at(-1)!;
+      expect(turn.prompt).toContain("长期离线使用");
+      expect(turn.prompt).not.toMatch(/SOLO_HISTORY_EXCLUDED|old-answer|AFTER_TRIGGER/);
+      expect(turn.prompt.trim()).toMatch(/请只给出计划$/);
+      expect(turn).toMatchObject({accessMode:"read",frozenMaterialsOnly:true,fullAccess:false,warmProcess:false,sessionRef:null});
+      expect(store.getSession(key)).toEqual(prior);
+      expect(store.runInputs(work.id,result.run.id)).toMatchObject({room_ids:[],notes_ids:[older.id],notes_room:"main"});
+      expect(store.listBoardItems(work.id)).toHaveLength(0);
+      expect(store.draftResult(work.id,result.run.id).content).toBe("draft");
+      codex.enqueue({kind:"text_delta",text:"done"});
+      const singleResult=await runner.dispatch({...key,planPrompt:"[MyAI Plan] 单间计划",access_mode:"read",planScope:"project",includeCrossRoomNotes:false}).done;
+      expect(codex.calls.at(-1)?.prompt).toContain("SOLO_HISTORY_EXCLUDED");
+      expect(codex.calls.at(-1)?.prompt).not.toContain("长期离线使用");
+      expect(store.listMessages(work.id,"codex")).toEqual(initial);
+      expect(store.runInputs(work.id,singleResult.run.id)?.room_ids).toContain(privateMsg.id);
+    } finally {store.close();}
+  });
+
+  it("skips identical automatic notes only on successful resume, resends changes and rebuilds", async () => {
+    const { store, work, codex, runner } = setup();
+    const note = (content_md: string) => store.addMessage({ work_id: work.id, room: "codex", sender_kind: "human", sender_id: "human", content_md });
+    const next = async () => {
+      const trigger = store.addMessage({ work_id: work.id, room: "main", sender_kind: "human", sender_id: "human", content_md: "下一轮" });
+      codex.enqueue({ kind: "session_ref", ref: "thread" }, { kind: "text_delta", text: "完成" });
+      await runner.dispatch({ work_id: work.id, room: "main", agent_id: "codex", trigger_msg_id: trigger.id, includeCrossRoomNotes: true }).done;
+      return codex.calls.at(-1)!.prompt;
+    };
+    try {
+      const latestReceipt = () => store.runInputs(work.id, store.listRuns(work.id)[0]!.id);
+      const a = note("SOLO_A");
+      expect(await next()).toContain("SOLO_A");
+      expect(latestReceipt()).toMatchObject({notes_room:"codex",notes_ids:[a.id]});
+      expect(await next()).not.toContain("SOLO_A");
+      expect(latestReceipt()).toMatchObject({notes_room:null,notes_ids:[]});
+      const b = note("SOLO_B");
+      expect(await next()).toContain("SOLO_B");
+      codex.enqueue("invalid_session");
+      expect(await next()).toContain("SOLO_B");
+      expect(codex.calls.at(-2)?.prompt).not.toContain("SOLO_B");
+      expect(latestReceipt()).toMatchObject({notes_room:"codex",notes_ids:[a.id,b.id]});
+    } finally { store.close(); }
+  });
+
   it("injects only each agent's own solo notes into main, and unconfirmed main summary into solo", async () => {
     const { store, work, codex, claude, runner } = setup();
     try {

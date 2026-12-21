@@ -87,7 +87,7 @@ beforeEach(() => {
   vi.spyOn(api, "health").mockResolvedValue({ agents: [] });
   vi.spyOn(api, "listMessages").mockResolvedValue([]);
   vi.spyOn(api, "listBoard").mockResolvedValue([]);
-  vi.spyOn(api, "listRuns").mockResolvedValue([]);
+  vi.spyOn(api, "listRuns").mockResolvedValue({ runs: [], total: 0, has_more: false });
   vi.spyOn(api, "usageSummary").mockResolvedValue({ global: [], work: null });
   vi.spyOn(api, "getPersona").mockResolvedValue({ enabled: false, persona: "", chattiness: "balanced" });
   vi.spyOn(api, "listMemories").mockResolvedValue([]);

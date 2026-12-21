@@ -1,10 +1,12 @@
+import { KeyStorageHint } from "./KeyStorageHint.tsx";
+import { CodexDualAuthCard } from "./CodexDualAuthCard.tsx";
 import { FactCardsSchema } from "@myai/shared/contracts";
 import { SkillsPanel } from "./SkillsPanel.tsx";
 import { SlashCommandsPanel } from "./SlashCommandsPanel.tsx";
 import { WorkflowsPanel } from "./WorkflowsPanel.tsx";
 import { requestDesktopPermission } from "../lib/desktopNotifications.ts";
 import { AgentAvatar } from "./AgentAvatar.tsx";
-import { pinnedModelEffortLabel } from "./RoomEngineSettings.tsx";
+import { effortLabel, modelEfforts, pinnedModelEffortLabel } from "./RoomEngineSettings.tsx";
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -37,11 +39,14 @@ import {
   type CreateAgentPayload,
   type GlobalSettings,
   type ModelOption,
+  type UpdateAgentPayload,
   type UsageRow,
   type UsageSummary,
 } from "../lib/api.ts";
 import { agentColors, formatCostUsd, formatNumber, formatResetAt } from "../lib/agentTheme.ts";
 import { AddEngineForm, type PresetKey } from "./AddEngineForm.tsx";
+import {IslandSettings} from "../island/IslandSettings.tsx";
+import {UsageCenter} from "./UsageCenter.tsx";
 import { ChatSoulPanel } from "./ChatSoulPanel.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 
@@ -85,6 +90,8 @@ interface SettingsCenterProps {
   engineOnly?: boolean;
   onOpenGlobal?: () => void;
   initialTab: SettingsTab;
+  usageIntent?:number;
+  roomContext?:React.ReactNode;
   initialAgentId: AgentId | null;
   agents: readonly AgentInfo[];
   savingModelAgents: ReadonlySet<AgentId>;
@@ -93,6 +100,7 @@ interface SettingsCenterProps {
   refreshingHealth?: boolean;
   globalSettings: GlobalSettings;
   dataDir?: string | null;
+  quotaMap?:ReadonlyMap<AgentId,import("../lib/api.ts").AgentQuotaSummary>;
   usageSummary: (UsageSummary & { workId: string | null }) | null;
   activeWorkId: string | null;
   onCheckEnvironment?: () => void;
@@ -100,20 +108,7 @@ interface SettingsCenterProps {
   savingSettings: boolean;
   settingsError: string | null;
   onSaveGlobalSettings: (patch: Partial<GlobalSettings>) => Promise<boolean>;
-  onUpdateAgent: (
-    agentId: AgentId,
-    body: {
-      enabled?: boolean;
-      label?: string;
-      trustFingerprint?: string | null;
-      allowWorkspaceFiles?: boolean;
-      allowClientPlugins?: boolean;
-      allowAutoParticipate?: boolean;
-      defaultModel?: string | null;
-      defaultEffort?: AgentInfo["default_effort"];
-      models?: ModelOption[];
-    },
-  ) => Promise<void>;
+  onUpdateAgent: (agentId: AgentId, body: UpdateAgentPayload) => Promise<void>;
   onSyncModels: (agentId: AgentId) => Promise<void>;
   onReloadModels: (agentId: AgentId) => Promise<void>;
   onCreateAgent?: (payload: CreateAgentPayload) => Promise<AgentInfo>;
@@ -186,6 +181,8 @@ export function SettingsCenter({
   engineOnly = false,
   onOpenGlobal,
   initialTab,
+  usageIntent,
+  roomContext,
   initialAgentId,
   agents,
   modelCatalogs,
@@ -195,6 +192,7 @@ export function SettingsCenter({
   globalSettings,
   dataDir,
   usageSummary,
+  quotaMap,
   activeWorkId,
   onCheckEnvironment,
   onClose,
@@ -217,6 +215,7 @@ export function SettingsCenter({
   const t = useT();
   const lang = useLang();
   const [tab, setTab] = useState<SettingsTab>(initialTab);
+  useEffect(()=>{if(usageIntent)setTab("usage");},[usageIntent]);
   const [selectedAgentId, setSelectedAgentId] = useState<AgentId | null>(
     initialAgentId ?? agents[0]?.agent_id ?? null,
   );
@@ -274,6 +273,8 @@ export function SettingsCenter({
 
   const [displayName, setDisplayName] = useState("");
   useEffect(() => setDisplayName(selectedAgent?.label ?? ""), [selectedAgent?.agent_id, selectedAgent?.label]);
+  const [cliCommand, setCliCommand] = useState("");
+  useEffect(() => setCliCommand(selectedAgent?.command ?? ""), [selectedAgent?.agent_id, selectedAgent?.command]);
 
   const runDiagnose = async (agentId: AgentId) => {
     setDiagnosing(true);
@@ -322,7 +323,7 @@ export function SettingsCenter({
     </label>;
   }
 
-  function toggle(key: "allowWriteBash" | "warmCliProcesses" | "allowConcurrentWrites" | "desktopNotifications" | "showAuditBadges", label: string) {
+  function toggle(key: "autoSuggestions" | "allowWriteBash" | "warmCliProcesses" | "allowConcurrentWrites" | "desktopNotifications" | "showAuditBadges", label: string) {
     return <label className="flex items-center gap-2">
       <input type="checkbox" checked={globalSettings[key]} disabled={busy || savingSettings}
         onChange={event => {
@@ -351,6 +352,7 @@ export function SettingsCenter({
   const savingModels = selectedAgent !== null && savingModelAgents.has(selectedAgent.agent_id);
   const modelsReady = modelsStatus === "ready" && !savingModels;
   const selectedModels = selectedCatalog?.models ?? [];
+  const efforts = selectedAgent ? modelEfforts(selectedAgent, selectedModels, selectedAgent.default_model) : [];
   const selectedHealth = selectedAgent ? healthMap.get(selectedAgent.agent_id) : undefined;
   const globalRows = usageSummary?.global ?? [];
   const workRows = usageSummary?.workId === activeWorkId ? usageSummary?.work ?? [] : [];
@@ -533,6 +535,8 @@ export function SettingsCenter({
                 {choice("uiFontSize", t.fontSizeLabel, {sm:t.sizeSmall, md:t.sizeMedium, lg:t.sizeLarge})}
                 {choice("uiChatWidth", t.chatWidthLabel, {narrow:t.widthNarrow, standard:t.widthStandard, wide:t.widthWide})}
                 {toggle("showAuditBadges", t.auditToggle)}
+                <IslandSettings options={globalSettings.desktopIsland} en={lang==="en"} disabled={busy||savingSettings}
+                  save={desktopIsland=>void saveSettings({desktopIsland})}/>
               </div>
             )}
 
@@ -822,7 +826,7 @@ export function SettingsCenter({
                     {selectedHealth && (
                       <span
                         className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                          selectedHealth.auth_status === "expired"
+                          ["expired", "logged_out"].includes(selectedHealth.auth_status)
                             ? "bg-[var(--status-err-bg)] text-[var(--status-err)]"
                             : selectedHealth.auth_status === "missing_key"
                               ? "bg-[var(--status-warn-bg)] text-[var(--status-warn)]"
@@ -831,8 +835,8 @@ export function SettingsCenter({
                                 : "bg-[var(--bg-card)] text-[var(--text-muted)] ring-1 ring-[var(--border-hairline)]"
                         }`}
                       >
-                        {selectedHealth.auth_status === "expired"
-                          ? t.authExpired
+                        {["expired", "logged_out"].includes(selectedHealth.auth_status)
+                          ? (selectedHealth.auth_status === "logged_out" ? t.authLoggedOut : t.authExpired)
                           : selectedHealth.auth_status === "missing_key"
                             ? t.authMissingKey
                             : selectedHealth.auth_status === "ok"
@@ -1050,6 +1054,53 @@ export function SettingsCenter({
                       className="rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2 py-1" /></label>
                     <button disabled={busy || !displayName.trim() || displayName.trim() === selectedAgent.label}>{t.save}</button>
                   </form>
+                  <p className="break-words text-xs text-[var(--text-secondary)]">
+                    {lang === "en" ? "Permanent mention" : "固定点名"} <code>@{selectedAgent.agent_id}</code>
+                    {!!selectedAgent.mention_aliases?.length && <>
+                      {" · "}{lang === "en" ? "Also accepts" : "也可使用"} {selectedAgent.mention_aliases.map(name => "@" + name).join("  ")}
+                    </>}
+                  </p>
+                  {selectedAgent.driver === "codex" && selectedAgent.command !== undefined && (
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      {lang === "en"
+                        ? "MyAI keeps Codex sessions in ~/.myai-codex. Sign in here once. Older chats resume from MyAI history."
+                        : "MyAI 将 Codex 会话独立保存在 ~/.myai-codex。首次使用请在此登录一次。旧对话会从 MyAI 聊天记录恢复。"}
+                    </p>
+                  )}
+                  {selectedAgent.command !== undefined && (
+                    <form
+                      className="flex flex-wrap items-center gap-2"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        const next = cliCommand.trim();
+                        if (next && !busy && next !== selectedAgent.command) {
+                          void runAction(
+                            () => onUpdateAgent(selectedAgent.agent_id, { command: next }),
+                            lang === "en" ? "CLI command path updated" : "CLI 命令路径已更新并立即生效",
+                          );
+                        }
+                      }}
+                    >
+                      <label className="flex min-w-0 flex-1 items-center gap-2">
+                        <span className="shrink-0">{lang === "en" ? "CLI Command" : "CLI 命令路径"}</span>
+                        <input
+                          data-agent-command-input
+                          value={cliCommand}
+                          onChange={(event) => setCliCommand(event.target.value)}
+                          placeholder="codex"
+                          className="min-w-0 flex-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2 py-1 font-mono text-[12px]"
+                        />
+                      </label>
+                      <button
+                        type="submit"
+                        data-save-agent-command
+                        disabled={busy || !cliCommand.trim() || cliCommand.trim() === selectedAgent.command}
+                        className="cursor-pointer rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-[12px] font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                      >
+                        {t.save}
+                      </button>
+                    </form>
+                  )}
                   <label className="flex flex-wrap items-center gap-2">
                     <input type="checkbox" checked={selectedAgent.trusted === true} disabled={busy || !selectedAgent.endpoint_fingerprint}
                       onChange={e => {
@@ -1117,7 +1168,9 @@ export function SettingsCenter({
                         onChange={(e) =>
                           void runAction(() =>
                             onUpdateAgent(selectedAgent.agent_id, {
-                              defaultModel: e.target.value ? e.target.value : null,
+                              defaultModel: e.target.value || null,
+                              ...(selectedAgent.default_effort && !modelEfforts(selectedAgent, selectedModels, e.target.value || null)
+                                .includes(selectedAgent.default_effort) && {defaultEffort: null}),
                             }),
                           )
                         }
@@ -1140,7 +1193,7 @@ export function SettingsCenter({
                       )}
                     </div>
 
-                    {selectedAgent.capabilities.supportedEfforts.length > 0 && (() => {
+                    {efforts.length > 0 && (() => {
                       const pinnedEffort = pinnedModelEffortLabel(selectedAgent.agent_id, selectedAgent.default_model);
                       return (
                         <div>
@@ -1150,7 +1203,7 @@ export function SettingsCenter({
                           <select
                             disabled={busy || savingModels || Boolean(pinnedEffort)}
                             title={pinnedEffort ? `当前模型已内置思考档位（${pinnedEffort}），运行时将按模型内置档位执行` : undefined}
-                            value={pinnedEffort ? "__pinned__" : (selectedAgent.default_effort ?? "")}
+                            value={pinnedEffort ? "__pinned__" : (selectedAgent.default_effort && efforts.includes(selectedAgent.default_effort) ? selectedAgent.default_effort : "")}
                             onChange={(e) =>
                               void runAction(() =>
                                 onUpdateAgent(selectedAgent.agent_id, {
@@ -1167,9 +1220,9 @@ export function SettingsCenter({
                             ) : (
                               <>
                                 <option value="">{t.effortDefault}</option>
-                                {selectedAgent.capabilities.supportedEfforts.map((lv) => (
+                                {efforts.map((lv) => (
                                   <option key={lv} value={lv}>
-                                    {lv === "low" ? t.effortLow : lv === "medium" ? t.effortMedium : lv === "xhigh" ? t.effortXHigh : lv === "max" ? t.effortMax : t.effortHigh}
+                                    {effortLabel(lv, t)}
                                   </option>
                                 ))}
                               </>
@@ -1216,14 +1269,7 @@ export function SettingsCenter({
                           {selectedAgent.auth.masked_hint ?? "—"}
                         </span>
                       </div>
-                      <p className="text-[11.5px] text-[var(--text-muted)]">{t.loginGuideApiKey}</p>
-                      <div className="text-[11px] text-[var(--text-secondary)]">
-                        {selectedAgent.auth.source === "secret"
-                          ? t.keySourceSecret
-                          : selectedAgent.auth.source === "env"
-                            ? t.keySourceEnv
-                            : t.keySourceNone}
-                      </div>
+                      <KeyStorageHint auth={selectedAgent.auth} />
                       <div className="flex gap-2">
                         <input
                           type="password"
@@ -1325,6 +1371,19 @@ export function SettingsCenter({
                   )}
                 </div>
 
+                {/* Codex Dual Quota & Auto-Switch */}
+                {selectedAgent.codex_auth && (
+                  <CodexDualAuthCard
+                    agentId={selectedAgent.agent_id}
+                    status={selectedAgent.codex_auth}
+                    busy={busy}
+                    onUpdateAgent={onUpdateAgent}
+                    onSaveSecret={onSaveSecret}
+                    onDeleteSecret={onDeleteSecret}
+                    runAction={runAction}
+                  />
+                )}
+
                 {/* Chat Soul & Memories (T15 · chat mode only) */}
                 <ChatSoulPanel key={selectedAgent.agent_id} agentId={selectedAgent.agent_id} />
 
@@ -1364,6 +1423,28 @@ export function SettingsCenter({
               <div className="max-w-[560px] space-y-5">
                 {toggle("allowWriteBash", t.bashToggle)}
                 {toggle("warmCliProcesses", t.warmCliToggle)}
+                <fieldset className="space-y-2 border-y border-[var(--border-hairline)] py-4">
+                  <legend className="font-medium">{lang==="en"?"Decision timers":"询问与计时"}</legend>
+                  {toggle("autoSuggestions",lang==="en"?"Let AI choose low-risk recommendations on timeout":"普通建议超时后，由 AI 采用推荐项")}
+                  {(["suggestionMinutes","importantMinutes"] as const).map(key=>
+                    <label className="flex flex-wrap items-center gap-2 text-sm" key={key}>
+                      {key==="suggestionMinutes" ? (lang==="en"?"Auto-select after":"普通建议自动选择") :
+                        (lang==="en"?"Pause important decisions after":"重要决策暂缓")}
+                      <input type="number" min={1} max={1440} step={1} key={globalSettings[key]}
+                        className="w-20 rounded-md border border-[var(--border-strong)] px-2 py-1"
+                        disabled={busy || savingSettings || key==="suggestionMinutes"&&!globalSettings.autoSuggestions}
+                        defaultValue={globalSettings[key]} onKeyDown={e=>{if(e.key==="Enter") e.currentTarget.blur();}}
+                        onBlur={e=>{
+                          const value=e.target.valueAsNumber;
+                          if(!Number.isInteger(value)||value<1||value>1440) e.target.value=String(globalSettings[key]);
+                          else if(value!==globalSettings[key]) void saveSettings({[key]:value});
+                        }}/>
+                      {lang==="en"?"minutes":"分钟后"}
+                    </label>)}
+                  <p className="text-xs leading-relaxed text-[var(--text-muted)]">{lang==="en"
+                    ?"New times apply to future questions. Turning off auto-select pauses open suggestions. Required confirmations never expire. A continuation uses quota."
+                    :"时长适用于新询问。关闭自动选择会暂停已有建议。必须确认的事项一直等你回复。自动选择后只读续接一次，会消耗额度。"}</p>
+                </fieldset>
                 <div className="space-y-1">
                   {toggle("allowConcurrentWrites", t.concurrentWritesToggle)}
                   <p className="pl-5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">{t.concurrentWritesHint}</p>
@@ -1476,6 +1557,9 @@ export function SettingsCenter({
             {/* TAB 4: Usage & Quota */}
             {tab === "usage" && (
               <div className="space-y-4">
+                <UsageCenter roomContext={roomContext} key={activeWorkId} active={activeWorkId} agents={agents} quotas={quotaMap}
+                  openTerminal={id=>void runAction(()=>onLaunchLogin(id,"interactive"))}
+                  onRefresh={onRefreshUsage} revision={usageSummary}/>
                 <div className="flex items-center justify-between">
                   <span className="text-[13px] font-semibold text-[var(--text-primary)]">
                     {t.usageSectionTitle} · {t.usageGlobalTotal}
@@ -1540,13 +1624,31 @@ export function SettingsCenter({
                     {t.appName} · {t.appSubtitle}
                   </div>
                   <p className="mt-1.5 text-[12.5px]">{t.aboutLocalFirstDesc}</p>
+                  <div className="mt-3 border-t border-[var(--border-hairline)] pt-3">
+                    <h3 className="font-semibold text-[var(--text-primary)]">
+                      {lang === "en" ? "What’s new in v0.2.1" : "第二版新功能 · v0.2.1"}
+                    </h3>
+                    <ul className="mt-2 list-disc space-y-1.5 pl-4">
+                      { (lang === "en" ? [
+                        "Click a member avatar to switch models for this work or open a private room.",
+                        "Open the task tree to check AI deliveries, verify steps or pair a phone.",
+                        "In Appearance, enable the desktop island to see pending decisions across works.",
+                        "In blind mode, opt into deep verification for this turn. A second round requires confirmation and uses more quota.",
+                      ] : [
+                        "点消息头像，切换本工作的模型、提及成员或进入单间。",
+                        "打开任务树，查看 AI 的交付依据、逐项核验，或通过「手机连接」扫码配对。",
+                        "在「外观」开启桌面灵动岛，展开「各工作」和「待办」查看谁在等你。",
+                        "盲答中可选「深度验证 · 仅本次」。第二轮需另行确认，会额外消耗额度。",
+                      ]).map(item => <li key={item}>{item}</li>)}
+                    </ul>
+                  </div>
                   {onOpenGuide && (
                     <button
                       type="button"
                       onClick={onOpenGuide}
                       className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-soft)]"
                     >
-                      <span>查看完整用法说明（单间隔离 · 盲答原理 · 协作流转）</span>
+                      <span>{lang === "en" ? "Open full guide (Chinese)" : "查看完整用法说明与新版操作指南"}</span>
                     </button>
                   )}
                 </div>

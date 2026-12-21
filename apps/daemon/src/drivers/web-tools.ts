@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
 import { lookup } from "node:dns/promises";
-import { request as httpRequest } from "node:http";
+import { request as httpRequest, type ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { isIP } from "node:net";
+import net, { isIP } from "node:net";
+import tls from "node:tls";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { resolveProxyFor, type ProxyConfig } from "../network-probe.ts";
 
 const exec = promisify(execFile);
 
@@ -155,86 +157,380 @@ export async function validatePublicUrl(rawUrl: string): Promise<URL> {
   return (await resolveAndPinPublicUrl(rawUrl)).url;
 }
 
-function defaultPinnedRequest(target: PinnedPublicTarget, signal: AbortSignal): Promise<PinnedHttpResponse> {
+export type ProxyResolver = (target: { protocol: "http:" | "https:"; host: string; port: number }) => Promise<ProxyConfig | null>;
+
+function encodeIpv6Bytes(ip: string): Buffer | null {
+  const clean = ip.replace(/^\[|\]$/g, "").toLowerCase();
+  const [leftRaw, rightRaw, extra] = clean.split("::");
+  if (extra !== undefined) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const out: number[] = [];
+    for (const tok of tokens) {
+      if (tok.includes(".")) {
+        const octets = tok.split(".").map(Number);
+        if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+        out.push(((octets[0]! << 8) | octets[1]!), ((octets[2]! << 8) | octets[3]!));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+  const left = parsePart(leftRaw ?? "");
+  const right = rightRaw !== undefined ? parsePart(rightRaw) : [];
+  if (!left || !right) return null;
+  const totalGroups = left.length + right.length;
+  if (rightRaw === undefined ? totalGroups !== 8 : totalGroups > 8) return null;
+  const zeros = rightRaw === undefined ? 0 : 8 - totalGroups;
+  const groups = [...left, ...new Array<number>(zeros).fill(0), ...right];
+  const buf = Buffer.alloc(16);
+  for (let i = 0; i < 8; i++) buf.writeUInt16BE(groups[i]!, i * 2);
+  return buf;
+}
+
+function openHttpProxyTunnel(
+  proxy: ProxyConfig,
+  destIp: string,
+  destFamily: 4 | 6,
+  destPort: number,
+  signal: AbortSignal,
+): Promise<net.Socket> {
   return new Promise((resolvePromise, rejectPromise) => {
+    if (signal.aborted) {
+      rejectPromise(signal.reason instanceof Error ? signal.reason : new Error("Request aborted"));
+      return;
+    }
+    let settled = false;
+    let headerBuf = Buffer.alloc(0);
+    const proxyServername = isIP(proxy.host.replace(/^\[|\]$/g, "")) ? undefined : proxy.host;
+    const socket: net.Socket = proxy.tls
+      ? tls.connect({ host: proxy.host, port: proxy.port, ...(proxyServername ? { servername: proxyServername } : {}) })
+      : net.connect({ host: proxy.host, port: proxy.port });
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+      socket.removeListener("data", onData);
+      socket.removeListener("error", onError);
+      socket.removeListener("close", onClose);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { socket.destroy(); } catch { /* ignore */ }
+      rejectPromise(err);
+    };
+    const onAbort = () => fail(signal.reason instanceof Error ? signal.reason : new Error("Proxy tunnel aborted"));
+    const onError = (err: Error) => fail(err);
+    const onClose = () => fail(new Error("HTTP proxy closed before CONNECT completed"));
+    const onData = (chunk: Buffer) => {
+      headerBuf = Buffer.concat([headerBuf, chunk]);
+      const idx = headerBuf.indexOf("\r\n\r\n");
+      if (idx === -1) {
+        if (headerBuf.length > 16_384) fail(new Error("HTTP proxy CONNECT header too large"));
+        return;
+      }
+      const head = headerBuf.subarray(0, idx).toString("latin1");
+      const firstLine = head.split("\r\n")[0] ?? "";
+      if (!/^HTTP\/1\.[01]\s+200\b/i.test(firstLine)) {
+        fail(new Error(`HTTP proxy CONNECT rejected (${firstLine || "unknown"})`));
+        return;
+      }
+      const leftover = headerBuf.subarray(idx + 4);
+      settled = true;
+      cleanup();
+      if (leftover.length > 0) socket.unshift(leftover);
+      resolvePromise(socket);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    socket.on("error", onError);
+    socket.on("close", onClose);
+    socket.on("data", onData);
+    const readyEvent = proxy.tls ? "secureConnect" : "connect";
+    socket.once(readyEvent, () => {
+      const pinnedAuthority = destFamily === 6 ? `[${destIp}]:${destPort}` : `${destIp}:${destPort}`;
+      const authLine = proxy.authHeader ? `Proxy-Authorization: ${proxy.authHeader}\r\n` : "";
+      socket.write(`CONNECT ${pinnedAuthority} HTTP/1.1\r\nHost: ${pinnedAuthority}\r\n${authLine}\r\n`);
+    });
+  });
+}
+
+function openSocks5ProxyTunnel(
+  proxy: ProxyConfig,
+  destIp: string,
+  destFamily: 4 | 6,
+  destPort: number,
+  signal: AbortSignal,
+): Promise<net.Socket> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (signal.aborted) {
+      rejectPromise(signal.reason instanceof Error ? signal.reason : new Error("Request aborted"));
+      return;
+    }
+    let addrPayload: Buffer;
+    let atypByte: number;
+    if (destFamily === 4) {
+      const octets = destIp.split(".").map(Number);
+      if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+        rejectPromise(new Error("Invalid IPv4 address for SOCKS5 proxy"));
+        return;
+      }
+      atypByte = 0x01;
+      addrPayload = Buffer.from(octets);
+    } else {
+      const v6 = encodeIpv6Bytes(destIp);
+      if (!v6) {
+        rejectPromise(new Error("Invalid IPv6 address for SOCKS5 proxy"));
+        return;
+      }
+      atypByte = 0x04;
+      addrPayload = v6;
+    }
+    let settled = false;
+    let stage: 0 | 1 = 0;
+    let buf = Buffer.alloc(0);
+    const socket = net.connect({ host: proxy.host, port: proxy.port });
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+      socket.removeListener("data", onData);
+      socket.removeListener("error", onError);
+      socket.removeListener("close", onClose);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { socket.destroy(); } catch { /* ignore */ }
+      rejectPromise(err);
+    };
+    const onAbort = () => fail(signal.reason instanceof Error ? signal.reason : new Error("SOCKS5 tunnel aborted"));
+    const onError = (err: Error) => fail(err);
+    const onClose = () => fail(new Error("SOCKS5 proxy closed before CONNECT completed"));
+    const onData = (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === 0) {
+        if (buf.length < 2) return;
+        if (buf[0] !== 0x05 || buf[1] !== 0x00) {
+          fail(new Error("SOCKS5 proxy authentication unsupported"));
+          return;
+        }
+        buf = buf.subarray(2);
+        stage = 1;
+        const req = Buffer.alloc(4 + addrPayload.length + 2);
+        req[0] = 0x05;
+        req[1] = 0x01; // CONNECT
+        req[2] = 0x00;
+        req[3] = atypByte;
+        addrPayload.copy(req, 4);
+        req.writeUInt16BE(destPort, 4 + addrPayload.length);
+        socket.write(req);
+        if (buf.length === 0) return;
+      }
+      if (stage === 1) {
+        if (buf.length < 4) return;
+        if (buf[0] !== 0x05 || buf[1] !== 0x00) {
+          fail(new Error(`SOCKS5 proxy CONNECT failed (code ${buf[1] ?? -1})`));
+          return;
+        }
+        const atyp = buf[3];
+        let needed = 0;
+        if (atyp === 0x01) needed = 4 + 4 + 2;
+        else if (atyp === 0x04) needed = 4 + 16 + 2;
+        else if (atyp === 0x03) {
+          if (buf.length < 5) return;
+          needed = 4 + 1 + buf[4]! + 2;
+        } else {
+          fail(new Error("SOCKS5 proxy returned invalid address type"));
+          return;
+        }
+        if (buf.length < needed) return;
+        const leftover = buf.subarray(needed);
+        settled = true;
+        cleanup();
+        if (leftover.length > 0) socket.unshift(leftover);
+        resolvePromise(socket);
+      }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    socket.on("error", onError);
+    socket.on("close", onClose);
+    socket.on("data", onData);
+    socket.once("connect", () => {
+      socket.write(Buffer.from([0x05, 0x01, 0x00]));
+    });
+  });
+}
+
+export function formatWebToolError(err: unknown): string {
+  if (!(err instanceof Error)) return "Web request failed";
+  const msg = err.message || "";
+  if (err.name === "TimeoutError" || /timed?\s*out|ETIMEDOUT/i.test(msg)) {
+    return "Web request timed out";
+  }
+  if (/HTTP proxy|SOCKS5 proxy/i.test(msg)) {
+    return "Web request rejected by proxy";
+  }
+  const httpStatus = /\(HTTP\s+(\d{3})\)/.exec(msg);
+  if (httpStatus) {
+    return `Web request failed (HTTP ${httpStatus[1]})`;
+  }
+  if (
+    /^(Invalid URL|Only http:\/\/|URLs with embedded credentials|Local or private hostnames|Private or loopback IP|Unable to resolve hostname|Hostname resolves to a private|Too many (?:search )?redirects|Redirect .* missing Location|Unsupported content-type|Web search is disabled|Web fetch is disabled)/i.test(
+      msg,
+    )
+  ) {
+    return msg;
+  }
+  return "Web request connection failed";
+}
+
+export function createPinnedRequester(resolveProxy: ProxyResolver = resolveProxyFor): PinnedRequester {
+  return async (target: PinnedPublicTarget, signal: AbortSignal): Promise<PinnedHttpResponse> => {
     const isHttps = target.url.protocol === "https:";
     const port = target.url.port ? Number(target.url.port) : isHttps ? 443 : 80;
+    const hostname = target.url.hostname.replace(/^\[|\]$/g, "");
+    const pinnedAuthority =
+      target.family === 6
+        ? `[${target.address}]${target.url.port ? `:${target.url.port}` : ""}`
+        : `${target.address}${target.url.port ? `:${target.url.port}` : ""}`;
+    const pinnedAbsoluteUrl = `${target.url.protocol}//${pinnedAuthority}${target.url.pathname}${target.url.search}`;
     const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]);
     const headers: Record<string, string> = {
       Host: target.url.host,
-      "User-Agent": "MyAI-Agent/1.0 (Local Assistant)",
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
       Accept: "text/html,application/xhtml+xml,text/plain,application/json,text/markdown;q=0.9,*/*;q=0.5",
+      "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
       "Accept-Encoding": "identity",
     };
-    let settled = false;
-    const finishErr = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      rejectPromise(err instanceof Error ? err : new Error(String(err)));
-    };
-    const req = isHttps
-      ? httpsRequest({
-          host: target.address,
-          family: target.family,
-          port,
-          method: "GET",
-          path: target.url.pathname + target.url.search,
-          headers,
-          servername: target.url.hostname.replace(/^\[|\]$/g, ""),
-          signal: reqSignal,
-        })
-      : httpRequest({
-          host: target.address,
-          family: target.family,
-          port,
-          method: "GET",
-          path: target.url.pathname + target.url.search,
-          headers,
-          signal: reqSignal,
-        });
-    req.on("error", finishErr);
-    req.on("response", (res) => {
-      const status = res.statusCode ?? 0;
-      if ([301, 302, 303, 307, 308].includes(status)) {
-        res.resume();
-        if (!settled) {
-          settled = true;
-          resolvePromise({ status, headers: res.headers, body: Buffer.alloc(0), truncatedBytes: false });
-        }
-        return;
+    const proxy = await resolveProxy({ protocol: isHttps ? "https:" : "http:", host: hostname, port });
+    let tunnelSocket: net.Socket | tls.TLSSocket | null = null;
+    if (proxy) {
+      if (proxy.kind === "socks") {
+        const rawSock = await openSocks5ProxyTunnel(proxy, target.address, target.family, port, reqSignal);
+        tunnelSocket = isHttps
+          ? tls.connect({ socket: rawSock, servername: hostname })
+          : rawSock;
+      } else if (isHttps) {
+        const rawSock = await openHttpProxyTunnel(proxy, target.address, target.family, port, reqSignal);
+        tunnelSocket = tls.connect({ socket: rawSock, servername: hostname });
       }
-      const chunks: Buffer[] = [];
-      let total = 0;
-      let truncatedBytes = false;
-      res.on("data", (chunk: Buffer | string) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (total + buf.byteLength > MAX_FETCH_BYTES) {
-          chunks.push(buf.subarray(0, MAX_FETCH_BYTES - total));
-          total = MAX_FETCH_BYTES;
-          truncatedBytes = true;
-          res.destroy();
+    }
+
+    return new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const finishErr = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (tunnelSocket) {
+          try { tunnelSocket.destroy(); } catch { /* ignore */ }
+        }
+        rejectPromise(err instanceof Error ? err : new Error(String(err)));
+      };
+      let req: ClientRequest;
+      if (tunnelSocket) {
+        const sock = tunnelSocket;
+        req = isHttps
+          ? httpsRequest({
+              method: "GET",
+              path: target.url.pathname + target.url.search,
+              headers,
+              createConnection: () => sock,
+              signal: reqSignal,
+            })
+          : httpRequest({
+              method: "GET",
+              path: target.url.pathname + target.url.search,
+              headers,
+              createConnection: () => sock,
+              signal: reqSignal,
+            });
+      } else if (proxy && proxy.kind === "http" && !isHttps) {
+        const proxyReqOpts = {
+          host: proxy.host,
+          port: proxy.port,
+          method: "GET",
+          path: pinnedAbsoluteUrl,
+          headers: {
+            ...headers,
+            ...(proxy.authHeader ? { "Proxy-Authorization": proxy.authHeader } : {}),
+          },
+          agent: false,
+          signal: reqSignal,
+        };
+        const proxyServername = isIP(proxy.host.replace(/^\[|\]$/g, "")) ? undefined : proxy.host;
+        req = proxy.tls
+          ? httpsRequest({ ...proxyReqOpts, ...(proxyServername ? { servername: proxyServername } : {}) })
+          : httpRequest(proxyReqOpts);
+      } else {
+        req = isHttps
+          ? httpsRequest({
+              host: target.address,
+              family: target.family,
+              port,
+              method: "GET",
+              path: target.url.pathname + target.url.search,
+              headers,
+              servername: hostname,
+              signal: reqSignal,
+            })
+          : httpRequest({
+              host: target.address,
+              family: target.family,
+              port,
+              method: "GET",
+              path: target.url.pathname + target.url.search,
+              headers,
+              signal: reqSignal,
+            });
+      }
+      req.on("error", finishErr);
+      req.on("response", (res) => {
+        const status = res.statusCode ?? 0;
+        if ([301, 302, 303, 307, 308].includes(status)) {
+          res.resume();
+          if (!settled) {
+            settled = true;
+            resolvePromise({ status, headers: res.headers, body: Buffer.alloc(0), truncatedBytes: false });
+          }
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let truncatedBytes = false;
+        res.on("data", (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (total + buf.byteLength > MAX_FETCH_BYTES) {
+            chunks.push(buf.subarray(0, MAX_FETCH_BYTES - total));
+            total = MAX_FETCH_BYTES;
+            truncatedBytes = true;
+            res.destroy();
+            if (!settled) {
+              settled = true;
+              resolvePromise({ status, headers: res.headers, body: Buffer.concat(chunks, total), truncatedBytes });
+            }
+            return;
+          }
+          chunks.push(buf);
+          total += buf.byteLength;
+        });
+        res.on("end", () => {
           if (!settled) {
             settled = true;
             resolvePromise({ status, headers: res.headers, body: Buffer.concat(chunks, total), truncatedBytes });
           }
-          return;
-        }
-        chunks.push(buf);
-        total += buf.byteLength;
+        });
+        res.on("error", (err) => {
+          if (!truncatedBytes) finishErr(err);
+        });
       });
-      res.on("end", () => {
-        if (!settled) {
-          settled = true;
-          resolvePromise({ status, headers: res.headers, body: Buffer.concat(chunks, total), truncatedBytes });
-        }
-      });
-      res.on("error", (err) => {
-        if (!truncatedBytes) finishErr(err);
-      });
+      req.end();
     });
-    req.end();
-  });
+  };
 }
+
+const defaultPinnedRequest = createPinnedRequester();
 
 export function extractTextFromHtml(html: string): { title: string; text: string } {
   const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
@@ -319,18 +615,69 @@ export function parseSearchResultsHtml(html: string, maxResults = 8): { title: s
   return results;
 }
 
-export async function searchWeb(
-  rawQuery: string,
+export function parseBingSearchResultsHtml(html: string, maxResults = 8): { title: string; url: string; snippet: string }[] {
+  const decode = (s: string) =>
+    s
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&#(\d+);/g, (_m, n) => {
+        const code = Number(n);
+        return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : "";
+      })
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const unwrapBingUrl = (rawHref: string): string => {
+    const cleaned = decode(rawHref).trim();
+    if (!/^https?:\/\//i.test(cleaned)) return "";
+    try {
+      const u = new URL(cleaned);
+      if (u.hostname.endsWith("bing.com") && u.pathname.startsWith("/ck/")) {
+        const enc = u.searchParams.get("u");
+        if (enc && enc.startsWith("a1")) {
+          const b64 = enc.slice(2).replace(/-/g, "+").replace(/_/g, "/");
+          const decoded = Buffer.from(b64, "base64").toString("utf8");
+          if (/^https?:\/\//i.test(decoded)) return decoded;
+        }
+      }
+      return u.toString();
+    } catch {
+      return "";
+    }
+  };
+
+  const results: { title: string; url: string; snippet: string }[] = [];
+  const blockRe = /<li\b[^>]*class="[^"]*\bb_algo\b[^"]*"[^>]*>([\s\S]*?)<\/li>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = blockRe.exec(html)) && results.length < maxResults) {
+    const block = m[1] ?? "";
+    const linkMatch = /<h2\b[^>]*>[\s\S]*?<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<\/h2>/i.exec(block);
+    if (!linkMatch) continue;
+    const url = unwrapBingUrl(linkMatch[1] ?? "");
+    const title = decode(linkMatch[2] ?? "");
+    if (!url || !title) continue;
+    const pMatch = /<p\b[^>]*>([\s\S]*?)<\/p>/i.exec(block);
+    results.push({
+      title,
+      url,
+      snippet: pMatch ? decode(pMatch[1] ?? "") : "",
+    });
+  }
+  return results;
+}
+
+async function fetchSearchHtml(
+  initialUrl: string,
   signal: AbortSignal,
-  deps?: { resolve?: HostResolver; request?: PinnedRequester },
+  resolveHost: HostResolver | undefined,
+  doRequest: PinnedRequester,
 ): Promise<string> {
-  const { query } = searchWebSchema.parse({ query: rawQuery });
-  const resolveHost = deps?.resolve;
-  const doRequest = deps?.request ?? defaultPinnedRequest;
-  let target = await resolveAndPinPublicUrl(
-    `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query.trim())}`,
-    resolveHost,
-  );
+  let target = await resolveAndPinPublicUrl(initialUrl, resolveHost);
   let response: PinnedHttpResponse | null = null;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     signal.throwIfAborted();
@@ -348,23 +695,60 @@ export async function searchWeb(
   if (!response || response.status < 200 || response.status >= 300) {
     throw new Error(`Web search failed (HTTP ${response?.status ?? 0})`);
   }
-  const html = response.body.toString("utf8");
-  const results = parseSearchResultsHtml(html, 8);
+  return response.body.toString("utf8");
+}
+
+export async function searchWeb(
+  rawQuery: string,
+  signal: AbortSignal,
+  deps?: { resolve?: HostResolver; request?: PinnedRequester; resolveProxy?: ProxyResolver },
+): Promise<string> {
+  const { query } = searchWebSchema.parse({ query: rawQuery });
+  const trimmed = query.trim();
+  const resolveHost = deps?.resolve;
+  const doRequest = deps?.request ?? (deps?.resolveProxy ? createPinnedRequester(deps.resolveProxy) : defaultPinnedRequest);
+  const providers: { name: string; url: string; parse: (html: string, max: number) => { title: string; url: string; snippet: string }[] }[] = [
+    {
+      name: "duckduckgo",
+      url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(trimmed)}`,
+      parse: parseSearchResultsHtml,
+    },
+    {
+      name: "bing",
+      url: `https://cn.bing.com/search?q=${encodeURIComponent(trimmed)}`,
+      parse: parseBingSearchResultsHtml,
+    },
+  ];
+  let lastError: Error | null = null;
+  for (const provider of providers) {
+    signal.throwIfAborted();
+    try {
+      const html = await fetchSearchHtml(provider.url, signal, resolveHost, doRequest);
+      const results = provider.parse(html, 8);
+      if (results.length > 0) {
+        return JSON.stringify({ query: trimmed, engine: provider.name, results });
+      }
+    } catch (err) {
+      signal.throwIfAborted();
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  if (lastError) throw lastError;
   return JSON.stringify({
-    query: query.trim(),
-    results,
-    ...(results.length === 0 ? { note: "未检索到结果，可尝试更换英文/中文关键词或直接提供网址使用 fetch_webpage" } : {}),
+    query: trimmed,
+    results: [],
+    note: "未检索到结果，可尝试更换英文/中文关键词或直接提供网址使用 fetch_webpage",
   });
 }
 
 export async function fetchWebpage(
   rawUrl: string,
   signal: AbortSignal,
-  deps?: { resolve?: HostResolver; request?: PinnedRequester },
+  deps?: { resolve?: HostResolver; request?: PinnedRequester; resolveProxy?: ProxyResolver },
 ): Promise<string> {
   const parsedArgs = fetchWebpageSchema.parse({ url: rawUrl });
   const resolveHost = deps?.resolve;
-  const doRequest = deps?.request ?? defaultPinnedRequest;
+  const doRequest = deps?.request ?? (deps?.resolveProxy ? createPinnedRequester(deps.resolveProxy) : defaultPinnedRequest);
   let target = await resolveAndPinPublicUrl(parsedArgs.url, resolveHost);
   let response: PinnedHttpResponse | null = null;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {

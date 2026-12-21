@@ -4,10 +4,13 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.ts";
 import { providersFromConfig } from "../src/drivers/index.ts";
-import { exec } from "../src/drivers/spawn.ts";
+import { apiKeyEnvs, exec } from "../src/drivers/spawn.ts";
+import { ModelCatalog } from "../src/models.ts";
+import { parsePinnedGeminiEffort } from "@myai/shared/contracts";
 import type { DriverAdapter, TurnInput } from "../src/drivers/types.ts";
 
-const configUrl = new URL("../../../config.example.json", import.meta.url);
+// Opt in separately to an actual machine configuration. Never edit or package credentials.
+const configUrl = process.env.MYAI_LIVE_CONFIG || new URL("../../../config.example.json", import.meta.url);
 async function reply(driver: DriverAdapter, input: TurnInput) {
   let text = "", fallback = "", ref = "", denied = false;
   for await (const e of driver.runTurn(input)) {
@@ -34,15 +37,24 @@ describe.skipIf(process.env.MYAI_LIVE_SMOKE !== "1")("real CLI smoke", () => {
   it.each(["codex", "gemini"] as const)("%s remembers a previous turn", async id => {
     const config = await loadConfig(configUrl);
     const driver = providersFromConfig(config)[id]!.adapter;
+    // agy retires model IDs. Use its current catalog, never a saved list or a non-Gemini fallback.
+    let model: string | null = null;
+    if (id === "gemini") {
+      const models = await new ModelCatalog().list(id, config.agents[id]!, undefined, true, apiKeyEnvs(config));
+      const gemini = models.filter(m => /^gemini-/i.test(m.id));
+      model = (gemini.find(m => parsePinnedGeminiEffort(m.id) === "low")
+        ?? gemini.find(m => !parsePinnedGeminiEffort(m.id)))?.id ?? null;
+      if (!model) throw new Error("当前 CLI 未列出可用的低强度或可调强度 Gemini 模型");
+    }
     await mkdir(config.scratchDir, { recursive: true });
     const cwd = await mkdtemp(join(config.scratchDir, "myai-live-"));
     const input = turn(cwd);
     const word = "BIRCH" + randomUUID().slice(0,6);
     try {
-      const first = await reply(driver, { ...input, model: id === "gemini" ? "gemini-3.8-flash-low" : null,
+      const first = await reply(driver, { ...input, model,
         effort: id === "codex" ? "high" : "low", prompt: "Remember " + word + ". Reply OK only. No tools." });
       expect(first.ref).toBeTruthy();
-      const next = await reply(driver, { ...input, runId: randomUUID(), model: id === "gemini" ? "gemini-3.8-flash-low" : null,
+      const next = await reply(driver, { ...input, runId: randomUUID(), model,
         effort: id === "codex" ? "medium" : "low", sessionRef: first.ref, prompt: "Repeat only the codeword." });
       expect(next.text).toContain(word);
       if (id === "codex") {

@@ -1,8 +1,22 @@
+import { resolveEfforts, type Effort } from "@myai/shared/capabilities";
+import type { Dictionary } from "@myai/shared/i18n/zh-CN";
 import { parsePinnedGeminiEffort } from "@myai/shared/contracts";
 import { useState } from "react";
 import { ChevronDown, RefreshCw } from "lucide-react";
 import type { AgentInfo, ModelOption } from "../lib/api.ts";
 import { useT } from "../lib/i18n.tsx";
+
+export function modelEfforts(agent: AgentInfo, models: readonly ModelOption[], model: string | null) {
+  const levels = agent.capabilities.supportedEfforts;
+  if (agent.capabilities.authKind !== "local_cli") return levels;
+  return resolveEfforts(agent.driver, models, model, levels);
+}
+
+export function effortLabel(level: Effort, t: Dictionary) {
+  const labels: Record<string,string> = { low:t.effortLow, medium:t.effortMedium, high:t.effortHigh, xhigh:t.effortXHigh,
+    max:t.effortMax, ultra:t.effortUltra, persistent:t.effortPersistent };
+  return Object.hasOwn(labels, level) ? labels[level]! : level;
+}
 
 type Defaults = { defaultModel?: string | null; defaultEffort?: AgentInfo["default_effort"] };
 
@@ -47,11 +61,11 @@ export function RoomEngineSettings({ agent, workOverride, models, onUpdate, onSy
     catch (err) { setError(err instanceof Error ? err.message : String(err)); }
     finally { setSyncing(false); }
   }
-  const efforts = agent.capabilities.supportedEfforts;
   const effectiveModel = workOverride?.model ?? agent.default_model;
-  const effectiveEffort = workOverride?.effort ?? agent.default_effort;
+  const efforts = modelEfforts(agent, models, effectiveModel);
+  const inherited = agent.default_effort && efforts.includes(agent.default_effort) ? agent.default_effort : null;
+  const effectiveEffort = workOverride?.effort && efforts.includes(workOverride.effort) ? workOverride.effort : inherited;
   const pinnedEffort = pinnedModelEffortLabel(agent.agent_id, effectiveModel);
-  const labels = {low:t.effortLow, medium:t.effortMedium, high:t.effortHigh, xhigh:t.effortXHigh, max:t.effortMax};
   const selectStyle = "min-w-0 max-w-[14rem] cursor-pointer appearance-none truncate rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] py-0.5 pl-2.5 pr-6 text-[12px] font-medium text-[var(--text-primary)] shadow-[0_1px_2px_rgba(26,24,22,0.03)] outline-none transition hover:border-[var(--border-strong)] focus:border-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-55";
   const busy = saving || syncing;
   return <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2.5 gap-y-1 py-0.5 text-[12px] text-[var(--text-muted)]">
@@ -59,7 +73,11 @@ export function RoomEngineSettings({ agent, workOverride, models, onUpdate, onSy
       <label className="relative inline-flex min-w-0 max-w-full items-center gap-1.5" title="仅对当前工作生效，不影响其他工作与全局默认">
         <span className="shrink-0">{t.defaultModelLabel}</span>
         <select className={selectStyle} disabled={busy} value={effectiveModel ?? ""}
-          onChange={e => void save({ defaultModel: e.target.value || null })}>
+          onChange={e => {
+            const model = e.target.value || null;
+            const drop = workOverride?.effort && !modelEfforts(agent, models, model ?? agent.default_model).includes(workOverride.effort);
+            void save({ defaultModel: model, ...(drop && { defaultEffort: null }) });
+          }}>
           <option value="">{agent.default_model ? `${t.modelDefault} (${agent.default_model})` : t.modelDefault}</option>
           {effectiveModel && !models.some(m => m.id === effectiveModel) &&
             <option value={effectiveModel}>{effectiveModel}</option>}
@@ -96,8 +114,8 @@ export function RoomEngineSettings({ agent, workOverride, models, onUpdate, onSy
             <option value="__pinned__">{`随模型内置 (${pinnedEffort})`}</option>
           ) : (
             <>
-              <option value="">{agent.default_effort ? `${t.effortDefault} (${labels[agent.default_effort] ?? agent.default_effort})` : t.effortDefault}</option>
-              {efforts.map(v => <option key={v} value={v}>{labels[v]}</option>)}
+              <option value="">{inherited ? `${t.effortDefault} (${effortLabel(inherited, t)})` : t.effortDefault}</option>
+              {efforts.map(v => <option key={v} value={v}>{effortLabel(v, t)}</option>)}
             </>
           )}
         </select>

@@ -9,6 +9,8 @@ import {
   Folder,
   FolderOpen,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   PanelRightOpen,
   ShieldCheck,
@@ -34,6 +36,7 @@ interface RoomTabsProps {
   mentionedRooms?: ReadonlySet<RoomId>;
   wsConnected: boolean;
   boardOpen: boolean;
+  drawerLabel?: string;
   pendingProposalCount: number;
   mainHasHistory: boolean;
   onSaveRoot: (root: string | null, extra_roots?: string[]) => Promise<void>;
@@ -47,6 +50,8 @@ interface RoomTabsProps {
   onOpenSnapshots?: () => void;
   onOpenLedger?: () => void;
   onUpdateMembers: (members: AgentId[]) => Promise<void>;
+  sidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
   rightSlot?: ReactNode;
 }
 
@@ -60,6 +65,7 @@ export function RoomTabs({
   mentionedRooms,
   wsConnected,
   boardOpen,
+  drawerLabel,
   pendingProposalCount,
   mainHasHistory,
   onSaveRoot,
@@ -73,6 +79,8 @@ export function RoomTabs({
   onOpenSnapshots,
   onOpenLedger,
   onUpdateMembers,
+  sidebarCollapsed = false,
+  onToggleSidebar,
   rightSlot,
 }: RoomTabsProps) {
   const t = useT();
@@ -201,18 +209,27 @@ export function RoomTabs({
   };
 
   return (
-    <header className="furrow-double-rule shrink-0 bg-[var(--bg-canvas)]">
+    <header className="room-header furrow-double-rule shrink-0 bg-[var(--bg-canvas)]">
       {/* Top Meta Row */}
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-5 pt-3 pb-1.5">
-        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
-          <h1 className="truncate text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
-            {work.title}
-          </h1>
-          <div className="relative min-w-0 max-w-full">
+          <div className="work-heading flex min-w-0 max-w-full items-center gap-2">
+          {onToggleSidebar && sidebarCollapsed && (
+            <button
+              type="button"
+              data-toggle-sidebar="expand"
+              onClick={onToggleSidebar}
+              title={lang === "en" ? "Expand sidebar" : "展开左侧栏"}
+              aria-label={lang === "en" ? "Expand sidebar" : "展开左侧栏"}
+              className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+            >
+              <PanelLeftOpen size={15} />
+            </button>
+          )}
+          <div className="relative min-w-0 max-w-[40%]">
             <button type="button" title={t.editRoot} aria-expanded={editingRoot} disabled={savingRoot}
               onClick={() => { setDraftRoot(work.root_path ?? ""); setDraftExtraRoots(work.extra_roots ?? []); setRootError(""); setEditingRoot(!editingRoot); }}
-              className="flex max-w-[300px] cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[12px] text-[var(--text-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]">
-              <Folder size={13} /><span className="truncate">{work.root_path ?? t.pureDiscussion}</span>
+              className="flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[12px] text-[var(--text-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]">
+              <Folder size={14} className="shrink-0" /><span className="truncate" title={work.root_path ?? undefined}>{work.root_path?.split(/[\\/]/).filter(Boolean).at(-1) || work.root_path || t.pureDiscussion}</span>
               {(work.extra_roots?.length ?? 0) > 0 && (
                 <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)]">
                   +{work.extra_roots!.length}
@@ -220,7 +237,7 @@ export function RoomTabs({
               )}
               <Pencil size={11} className="opacity-60" />
             </button>
-            {editingRoot && <form data-popup className="furrow-card absolute left-0 z-30 mt-1 w-96 rounded-xl bg-[var(--bg-card)] p-3 text-[12px]"
+            {editingRoot && <form data-popup className="furrow-card absolute left-0 z-30 mt-1 w-96 max-w-[80vw] rounded-xl bg-[var(--bg-card)] p-3 text-[12px]"
               onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === "Escape" && !savingRoot) { e.preventDefault(); setEditingRoot(false); } }}
               onSubmit={e => { e.preventDefault(); void saveRoot(); }}>
               <label>{t.editRoot}
@@ -296,9 +313,13 @@ export function RoomTabs({
               </div>
             </form>}
           </div>
-        </div>
+            <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" />
+            <h1 className="truncate text-[17px] font-semibold tracking-tight text-[var(--text-primary)]" title={work.title}>
+              {work.title}
+            </h1>
+          </div>
 
-        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+        <div className="room-controls flex min-w-0 max-w-full flex-wrap items-center gap-1">
           {/* Work Member Manager Popover */}
           <div className="relative">
             <button
@@ -308,7 +329,7 @@ export function RoomTabs({
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
             >
               <UserPlus className="h-3.5 w-3.5" />
-              <span>
+              <span className="room-tool-label">
                 {t.manageMembers} ({work.members.length})
               </span>
             </button>
@@ -570,7 +591,7 @@ export function RoomTabs({
               className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
             >
               <FileDiff className="h-3.5 w-3.5" />
-              <span>{t.snapshotsBtn}</span>
+              <span className="room-tool-label">{t.snapshotsBtn}</span>
             </button>
           )}
 
@@ -583,22 +604,22 @@ export function RoomTabs({
               className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
             >
               <ShieldCheck className="h-3.5 w-3.5" />
-              <span>{t.ledgerBtn}</span>
+              <span className="room-tool-label">{t.ledgerBtn}</span>
             </button>
           )}
 
-          {/* Blackboard Open Trigger (shown only when collapsed to avoid duplicating right-panel header) */}
+          {/* Reopen the selected workbench tab. The badge belongs to board proposals. */}
           {!boardOpen && (
             <button
               type="button"
               onClick={onToggleBoard}
-              title={t.blackboard}
+              title={t.drawerTabTimeline+" · "+t.drawerTabTree+" · "+t.blackboard}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
             >
               <PanelRightOpen className="h-3.5 w-3.5" />
-              <span>{t.blackboard}</span>
+              <span className="room-tool-label">{drawerLabel ?? t.drawerTabTimeline}</span>
               {pendingProposalCount > 0 && (
-                <span className="rounded-full bg-[var(--status-warn)] px-1.5 text-[11px] font-semibold text-[var(--on-primary)]">
+                <span title={t.blackboard} className="rounded-full bg-[var(--status-warn)] px-1.5 text-[11px] font-semibold text-[var(--on-primary)]">
                   {pendingProposalCount}
                 </span>
               )}
@@ -615,7 +636,7 @@ export function RoomTabs({
             }`}
           >
             {wsConnected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
-            <span>{wsConnected ? t.wsConnectedShort : t.wsReconnectingShort}</span>
+            <span className="room-tool-label">{wsConnected ? t.wsConnectedShort : t.wsReconnectingShort}</span>
           </span>
         </div>
       </div>
@@ -643,10 +664,11 @@ export function RoomTabs({
               <button
                 type="button"
                 data-room-tab="main"
+                aria-current={activeRoom === "main" ? "page" : undefined}
                 onClick={() => onSelectRoom("main")}
                 className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-t-lg border border-b-2 px-3 py-1.5 text-[13px] transition ${
                   activeRoom === "main"
-                    ? "border-[var(--border-hairline)] border-b-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_11%,var(--bg-card))] font-semibold text-[var(--text-primary)] shadow-[0_1px_2px_rgba(26,24,22,0.06)]"
+                    ? "border-transparent border-b-[var(--accent-primary)] font-semibold text-[var(--accent-primary)]"
                     : "border-transparent font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]/70 hover:text-[var(--text-secondary)]"
                 }`}
               >
@@ -694,10 +716,11 @@ export function RoomTabs({
                   key={memberId}
                   type="button"
                   data-room-tab={memberId}
+                  aria-current={selected ? "page" : undefined}
                   onClick={() => onSelectRoom(memberId)}
                   className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-t-lg border border-b-2 px-3 py-1.5 text-[13px] transition ${
                     selected
-                      ? "border-[var(--border-hairline)] border-b-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_11%,var(--bg-card))] font-semibold text-[var(--text-primary)] shadow-[0_1px_2px_rgba(26,24,22,0.06)]"
+                      ? "border-transparent border-b-[var(--accent-primary)] font-semibold text-[var(--accent-primary)]"
                       : "border-transparent font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]/70 hover:text-[var(--text-secondary)]"
                   }`}
                 >

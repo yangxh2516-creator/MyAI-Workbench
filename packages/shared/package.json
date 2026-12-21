@@ -3,9 +3,29 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./runDisplay": {
+      "myai-runtime": "./dist/runDisplay.js",
+      "default": "./src/runDisplay.ts"
+    },
+    "./mentions": {
+      "myai-runtime": "./dist/mentions.js",
+      "default": "./src/mentions.ts"
+    },
     "./contracts": {
       "myai-runtime": "./dist/contracts.js",
       "default": "./src/contracts.ts"
+    },
+    "./daily": {
+      "myai-runtime": "./dist/daily.js",
+      "default": "./src/daily.ts"
+    },
+    "./roomNumbers": {
+      "myai-runtime": "./dist/roomNumbers.js",
+      "default": "./src/roomNumbers.ts"
+    },
+    "./phone": {
+      "myai-runtime": "./dist/phone.js",
+      "default": "./src/phone.ts"
     },
     "./capabilities": {
       "myai-runtime": "./dist/capabilities.js",

@@ -1,14 +1,15 @@
 import { RequestReview, ReviewDialog, ReviewCard } from "./components/DeliveryReview.tsx";
 import { WorkBriefBar } from "./components/WorkBriefBar.tsx";
 import { OnboardingModal } from "./components/OnboardingModal.tsx";
+import { CompactDialog } from "./components/CompactDialog.tsx";
 import { UsageGuideModal } from "./components/UsageGuideModal.tsx";
 import { QuickSwitcher } from "./components/QuickSwitcher.tsx";
-import { notifyDesktop } from "./lib/desktopNotifications.ts";
+import { notifyDesktop, resetDesktopNotifications } from "./lib/desktopNotifications.ts";
 import { GlobalSettingsSchema } from "@myai/shared/contracts";
 import { RoomEngineSettings } from "./components/RoomEngineSettings.tsx";
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { X } from "lucide-react";
-import type { Review, ApiResponse, BlackboardItem, Message, Run, WebSocketEvent, Work, WritePolicy } from "@myai/shared/contracts";
+import { Menu, PanelLeftOpen, X } from "lucide-react";
+import type { Review, HandoffScope, ApiResponse, BlackboardItem, Message, Run, WebSocketEvent, Work, WritePolicy } from "@myai/shared/contracts";
 import { getDictionary, I18nProvider } from "./lib/i18n.tsx";
 import {
   api,
@@ -24,25 +25,37 @@ import {
   type RoomId,
   type SendMessagePayload,
   type SlashCommand,
+  type UpdateAgentPayload,
   type UsageSummary,
   type WorkMode,
   type Workflow,
 } from "./lib/api.ts";
 import { resolveDefaultRoom, shouldAutoOpenBoard } from "./lib/composerRules.ts";
+import {latestResult,type PlanJump} from "./lib/planJump.ts";
+import {RecoveryChecks} from "./components/RecoveryChecks.tsx";
+import { DailyBrief } from "./components/DailyBrief.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { RoomTabs } from "./components/RoomTabs.tsx";
-import { ChatPane, type RunActivityItem, type RunNotice } from "./components/ChatPane.tsx";
-import { WorkUsageBar } from "./components/WorkUsageBar.tsx";
+import { LiveDisplayBuffer } from "./lib/liveDisplay.ts";
+import { ChatPane, type RunNotice } from "./components/ChatPane.tsx";
+import { MemberCardPopover, type MemberCardAnchor } from "./components/MemberCardPopover.tsx";
+import { useIsland, useIslandReviews } from "./island/bridge.ts";
+import { PhoneBanner } from "./mobile/PhoneSharing.tsx";
+import { RoomContextUsage, WorkUsageBar } from "./components/WorkUsageBar.tsx";
 import { Composer, type PendingDraftDoc, type PendingDraftImage, type PendingQuote, type QueuedComposerItem } from "./components/Composer.tsx";
 import { WorkbenchDrawer, type DrawerTab } from "./components/WorkbenchDrawer.tsx";
 import { LightBeamOverlay, type LightBeamEvent } from "./components/LightBeamOverlay.tsx";
+import { forgetEditor } from "./lib/planRecovery.ts";
+import { applyActivityMessage, reconcileActivity } from "./lib/activityGraph.ts";
 import { agentColors } from "./lib/agentTheme.ts";
 import { LedgerModal } from "./components/LedgerModal.tsx";
 import { SettingsCenter, type ModelCatalogEntry, type SettingsTab } from "./components/SettingsCenter.tsx";
 import { SnapshotsDrawer } from "./components/SnapshotsDrawer.tsx";
 
+const isRunResult = (item: ApiResponse<"listInbox">["items"][number]) =>
+  item.kind === "completed" || item.kind === "stopped" || item.kind === "failed";
 const LIVE_STATUSES = new Set<Run["status"]>(["queued", "starting", "running"]);
-const TERMINAL_STATUSES = new Set<Run["status"]>(["completed", "failed", "stopped", "usage_limit"]);
+const TERMINAL_STATUSES = new Set<Run["status"]>(["completed", "merged", "failed", "stopped", "usage_limit"]);
 const FAILURE_STATUSES = new Set<Run["status"]>(["failed", "stopped", "usage_limit"]);
 const ERROR_STATUSES = new Set<Run["status"]>(["failed", "usage_limit"]);
 const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = GlobalSettingsSchema.parse({});
@@ -103,24 +116,39 @@ export function App() {
   const lastRoomByWorkRef = useRef<Record<string, RoomId> | null>(null);
   if (lastRoomByWorkRef.current === null) lastRoomByWorkRef.current = loadLastRooms();
   const [mainHasHistory, setMainHasHistory] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [roomMessages, setMessages] = useState<Message[]>([]);
+  // The keyed pane mounts before the room-loading effect clears the old history.
+  // Scope the first render too, including the composer and pending navigation.
+  const messages = useMemo(() => roomMessages.filter(
+    m => m.work_id === activeWorkId && m.room === activeRoom,
+  ), [roomMessages, activeWorkId, activeRoom]);
   const [mainMergeMessages, setMainMergeMessages] = useState<Message[]>([]);
   const mainMergeLoadedWorkRef = useRef<string | null>(null);
   const [boardItems, setBoardItems] = useState<BlackboardItem[]>([]);
   const [blindRevision, refreshBlind] = useState(0);
   const [blindFeed, setBlindFeed] = useState<{ work: string; groups: ApiResponse<"listBlindGroups"> } | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
-  const [streamBuffers, setStreamBuffers] = useState<Map<string, string>>(() => new Map());
-  const [runActivities, setRunActivities] = useState<Map<string, RunActivityItem[]>>(() => new Map());
+  const [runsTotal, setRunsTotal] = useState(0);
+  const [runsHasMore, setRunsHasMore] = useState(false);
+  const [loadingMoreRuns, setLoadingMoreRuns] = useState(false);
+  const [displayBuffer]=useState(()=>new LiveDisplayBuffer());
+  const [display,setDisplay]=useState(()=>displayBuffer.view());
   const [notices, setNotices] = useState<RunNotice[]>([]);
+  const [sharing,setSharing]=useState<Extract<WebSocketEvent,{type:"phone_activity"}>>();
   const [wsConnected, setWsConnected] = useState(false);
+  const [showRooms,setShowRooms]=useState(false);
+  useEffect(()=>setShowRooms(false),[activeWorkId,activeRoom]);
   const [boardOpen, setBoardOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<DrawerTab>("board");
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>("timeline");
   const [lightBeams, setLightBeams] = useState<LightBeamEvent[]>([]);
   const forkPending = useRef(false);
   const [forking, setForking] = useState(false);
   const compactPending = useRef(false);
   const [compacting, setCompacting] = useState(false);
+  const [handoff, setHandoff] = useState<{
+    workId: string; room: RoomId; initial: string; error?: string;
+  } & Awaited<ReturnType<typeof api.previewCompactRoom>>>();
+  useEffect(() => { setHandoff(undefined); }, [activeWorkId, activeRoom]);
   const [sending, setSending] = useState(false);
   const [queuedByRoom, setQueuedByRoom] = useState<Record<string, QueuedComposerItem[]>>({});
   const draftsByRoomRef = useRef<Record<string, string>>({});
@@ -131,6 +159,9 @@ export function App() {
   const [drafting, setDrafting] = useState(false);
   const [selectedQuoteIds, setSelectedQuoteIds] = useState<number[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [recoveryWork,recover]=useState<string>();
+  const [brief,setBrief]=useState<ReadonlySet<string>>();
+  const [inboxWork,setInboxWork]=useState<string|null>(null);
   const [inboxOpen, setInboxOpen] = useState(false);
   const [inboxItems, setInboxItems] = useState<ApiResponse<"listInbox">["items"]>([]);
   const inboxItemsRef = useRef(inboxItems);
@@ -157,22 +188,29 @@ export function App() {
     });
   }, []);
   const visibleInboxItems = useMemo(() => {
-    if (dismissedInboxIds.length === 0) return inboxItems;
     const dismissed = new Set(dismissedInboxIds);
-    return inboxItems.filter((item) => item.kind === "running" || !dismissed.has(item.id));
+    return inboxItems.filter((item) => item.kind !== "running" && (item.kind==="recovery" || item.kind==="plan" || !dismissed.has(item.id)));
   }, [inboxItems, dismissedInboxIds]);
+  const inboxRows=useMemo(()=>inboxWork?visibleInboxItems.filter(item=>item.work_id===inboxWork):visibleInboxItems,
+    [inboxWork,visibleInboxItems]);
   const dismissableInboxIds = useMemo(
-    () => visibleInboxItems.filter((item) => item.kind !== "running").map((item) => item.id),
-    [visibleInboxItems],
+    () => inboxRows.filter((item) => item.kind!=="recovery" && item.kind!=="plan").map((item) => item.id),
+    [inboxRows],
   );
   const [saveSkillDraft, setSaveSkillDraft] = useState<{ name: string; description: string; content_md: string } | null>(null);
+  const [memberCard, setMemberCard] = useState<MemberCardAnchor | null>(null);
+  const [composerMentionNonce, setComposerMentionNonce] = useState(0);
+  const [forkModal, setForkModal] = useState<{ messageId: number; room: RoomId } | null>(null);
+  const [forkTitle, setForkTitle] = useState("");
+  const [forkSoloRooms, setForkSoloRooms] = useState<string[]>([]);
+  useEffect(() => { setMemberCard(null); setForkModal(null); }, [activeWorkId]);
   const [savingSkill, setSavingSkill] = useState(false);
   const [skillSavedToast, setSkillSavedToast] = useState<string | null>(null);
   const inboxReqSeqRef = useRef(0);
   const lastAppliedInboxReqIdRef = useRef(0);
   const inFlightInboxReqIdsRef = useRef<Set<number>>(new Set());
   const pendingAutoDismissRef = useRef<{ key: string; maxReqId: number } | null>(null);
-  const refreshInbox = useCallback(async () => {
+  const refreshInbox = useCallback(async (options?: { dismissCurrentCompleted?: boolean }) => {
     if (typeof api.listInbox !== "function") return;
     const reqId = ++inboxReqSeqRef.current;
     inFlightInboxReqIdsRef.current.add(reqId);
@@ -186,10 +224,16 @@ export function App() {
       const pending = pendingAutoDismissRef.current;
       const currentKey = activeWorkRef.current ? `${activeWorkRef.current}:${activeRoomRef.current}` : null;
       if (pending && pending.key === currentKey && reqId <= pending.maxReqId) {
-        const seenFailedIds = items
-          .filter((item) => item.kind === "failed" && item.work_id === activeWorkRef.current && item.room === activeRoomRef.current)
+        const seenResultIds = items
+          .filter((item) => isRunResult(item) && item.work_id === activeWorkRef.current && item.room === activeRoomRef.current)
           .map((item) => item.id);
-        if (seenFailedIds.length > 0) dismissInboxIds(seenFailedIds);
+        if (seenResultIds.length > 0) dismissInboxIds(seenResultIds);
+      }
+      if (options?.dismissCurrentCompleted && document.visibilityState === "visible") {
+        const viewedCompletedIds = items
+          .filter((item) => item.kind === "completed" && item.work_id === activeWorkRef.current && item.room === activeRoomRef.current)
+          .map((item) => item.id);
+        if (viewedCompletedIds.length > 0) dismissInboxIds(viewedCompletedIds);
       }
     } catch {
       /* ignore transient inbox load failure */
@@ -220,12 +264,16 @@ export function App() {
     tab: SettingsTab;
     agentId: AgentId | null;
     engineOnly?: boolean;
+    usageIntent?:number;
   }>({ open: false, tab: "general", agentId: null });
   const [targetSnapshot, setTargetSnapshot] = useState<string | null>(null);
   const [snapshotRevision, refreshSnapshots] = useState(0);
   const [snapshotList, setSnapshotList] = useState<{ work: string; root: string; rows: RunSnapshot[] } | null>(null);
   const [reviewFeed,setReviewFeed]=useState<{work:string;root:string|null;data:ApiResponse<"listReviews">}|null>(null);
   const [reviewRevision,refreshReviews]=useState(0);
+  const [planEpoch,refreshPlans]=useState(0);
+  const [planJump,focusPlan]=useState<PlanJump>();
+  const [planRequest,showProposal]=useState<{work:string;id:number}>();
   const [reviewMessage,setReviewMessage]=useState<Message|null>(null);
   const [selectedReview,setSelectedReview]=useState<Review|null>(null);
   const [pendingModeSwitch, setPendingModeSwitch] = useState<{ title: string; detail: string; apply: () => Promise<void> } | null>(null);
@@ -238,6 +286,8 @@ export function App() {
   const activeWorkRef = useRef<string | null>(null);
   const activeRoomRef = useRef<RoomId>("main");
   const lastMsgIdRef = useRef<number | null>(null);
+  const latestRoomMessages = useRef(messages);
+  latestRoomMessages.current = messages;
   const pendingRoomMessages = useRef<Message[] | null>(null);
   const roomLoadSeqRef = useRef<number>(0);
   const usageSeqRef = useRef<number>(0);
@@ -272,38 +322,77 @@ export function App() {
     setErrorBanner(err instanceof Error ? err.message : String(err));
   }, []);
 
+  const defaultRailWidth = () => window.innerWidth >= 1280 ? 304 : 248;
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
       const saved = Number(window.localStorage.getItem("myai:sidebarWidth"));
-      return Number.isFinite(saved) && saved >= 200 && saved <= 360 ? saved : 248;
+      return Number.isFinite(saved) && saved >= 200 && saved <= 360 ? saved : defaultRailWidth();
     } catch {
-      return 248;
+      return defaultRailWidth();
     }
   });
-  const [boardWidth, setBoardWidth] = useState<number>(() => {
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
-      const saved = Number(window.localStorage.getItem("myai:boardWidth"));
-      return Number.isFinite(saved) && saved >= 240 && saved <= 440 ? saved : 304;
+      return window.localStorage.getItem("myai:sidebarCollapsed") === "1";
     } catch {
-      return 304;
+      return false;
     }
   });
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try { window.localStorage.setItem("myai:sidebarCollapsed", next ? "1" : "0"); } catch { /* ignore */ }
+      return next;
+    });
+  }, []);
+  const [viewport,setViewport] = useState(()=>window.innerWidth);
+  useEffect(()=>{
+    const onResize=()=>setViewport(window.innerWidth);
+    window.addEventListener("resize",onResize);
+    onResize();
+    return ()=>window.removeEventListener("resize",onResize);
+  },[]);
+  const [treeColumns,setTreeColumns]=useState(0);
+  const [preferredWidths,setPreferredWidths]=useState(()=>{
+    const saved=(key:string)=>{
+      try {
+        const value=Number(window.localStorage.getItem(key));
+        return Number.isFinite(value) && value>=240 ? value : undefined;
+      } catch { return undefined; }
+    };
+    return {tree:saved("myai:treeWidth"),board:saved("myai:boardWidth")};
+  });
+  const paneKey=drawerTab==="tree" ? "tree" : "board";
+  const setBoardWidth=useCallback((value:number|undefined)=>{
+    setPreferredWidths(prev=>({...prev,[paneKey]:value}));
+    const key=paneKey==="tree" ? "myai:treeWidth" : "myai:boardWidth";
+    try {
+      if(value===undefined) window.localStorage.removeItem(key);
+      else window.localStorage.setItem(key,String(value));
+    } catch { /* Use in-memory preferences. */ }
+  },[paneKey]);
   const [resizingPane, setResizingPane] = useState<"sidebar" | "board" | null>(null);
-
-  const clampSidebar = useCallback((candidate: number, currentBoard: number, isBoardOpen: boolean) => {
-    const viewport = typeof window === "undefined" ? 1280 : window.innerWidth;
-    const maxByViewport = Math.max(200, viewport - (isBoardOpen ? currentBoard : 0) - 420);
-    return Math.round(Math.min(Math.min(360, maxByViewport), Math.max(200, candidate)));
-  }, []);
-
-  const clampBoard = useCallback((candidate: number, currentSidebar: number) => {
-    const viewport = typeof window === "undefined" ? 1280 : window.innerWidth;
-    const maxByViewport = Math.max(240, viewport - currentSidebar - 420);
-    return Math.round(Math.min(Math.min(440, maxByViewport), Math.max(240, candidate)));
-  }, []);
+  const effectiveSidebarWidth = sidebarCollapsed ? 0 : sidebarWidth;
+  // Keep 420px for the conversation and 6px for each resize handle.
+  // In narrow windows the workbench overlays the conversation.
+  const overlay=viewport<effectiveSidebarWidth+432+240;
+  const maxBoard=overlay ? viewport : viewport-effectiveSidebarWidth-432;
+  const normalWidth=viewport>=1280 ? 352 : 304;
+  const naturalWidth=paneKey==="tree" && treeColumns
+    ? Math.max(normalWidth,Math.min(treeColumns*154+48,overlay ? Math.round(viewport*.85) : Math.round(viewport*.56)))
+    : normalWidth;
+  const clampBoard=useCallback((candidate:number)=>
+    Math.round(Math.min(maxBoard,Math.max(240,candidate))),[maxBoard]);
+  // A temporary window resize must not overwrite the user's preferred width.
+  const boardWidth=clampBoard(preferredWidths[paneKey] ?? naturalWidth);
+  const clampSidebar = useCallback((candidate:number,currentBoard:number,isBoardOpen:boolean)=>{
+    const maxByViewport=Math.max(200,viewport-(isBoardOpen && !overlay ? currentBoard : 0)-432);
+    return Math.round(Math.min(360,maxByViewport,Math.max(200,candidate)));
+  },[viewport,overlay]);
 
   const startResize = useCallback((pane: "sidebar" | "board", e: ReactPointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    e.currentTarget.focus({preventScroll:true});
     setResizingPane(pane);
     const startX = e.clientX;
     const initialSidebar = sidebarWidth;
@@ -315,9 +404,8 @@ export function App() {
         setSidebarWidth(next);
         try { window.localStorage.setItem("myai:sidebarWidth", String(next)); } catch { /* ignore */ }
       } else {
-        const next = clampBoard(initialBoard - dx, initialSidebar);
+        const next = clampBoard(initialBoard - dx);
         setBoardWidth(next);
-        try { window.localStorage.setItem("myai:boardWidth", String(next)); } catch { /* ignore */ }
       }
     };
     const onUp = () => {
@@ -329,7 +417,7 @@ export function App() {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
-  }, [sidebarWidth, boardWidth, boardOpen, clampSidebar, clampBoard]);
+  }, [sidebarWidth, boardWidth, boardOpen, clampSidebar, clampBoard, setBoardWidth]);
 
   const healthMap = useMemo(() => {
     const map = new Map<AgentId, AgentHealth>();
@@ -389,6 +477,15 @@ export function App() {
     },
     [loadModelsForAgent],
   );
+
+  const refreshAgents = useCallback(async () => {
+    try {
+      const list = await api.listAgents();
+      setAgents(list);
+    } catch {
+      // Ignore transient background refresh errors.
+    }
+  }, []);
 
   const loadAgents = useCallback(async () => {
     const list = await api.listAgents();
@@ -472,6 +569,17 @@ export function App() {
     }
   }, []);
 
+  // Login happens in a separate terminal. Bypass cached quotas on return.
+  const signedOutAgents = useRef(new Set<AgentId>());
+  useEffect(() => {
+    for (const { agent_id, auth_status } of healthList) {
+      if (auth_status === "logged_out") signedOutAgents.current.add(agent_id);
+      if (auth_status === "ok" && signedOutAgents.current.delete(agent_id)) {
+        void loadQuotas(true, agent_id);
+      }
+    }
+  }, [healthList, loadQuotas]);
+
   useEffect(() => {
     const refreshIfVisible = () => {
       if (document.visibilityState === "visible") {
@@ -519,6 +627,16 @@ export function App() {
     }
   }, []);
 
+  const drawers = useRef(new Map<string, { tab: DrawerTab; open: boolean }>());
+  function chooseDrawer(id: string, tab: DrawerTab, open: boolean) {
+    boardManualOverrideRef.current = true;
+    drawers.current.set(id, { tab, open });
+    try { window.localStorage.setItem("myai:drawer:" + id, JSON.stringify({ tab, open })); }
+    catch { /* Keep the in-memory selection when local storage is unavailable. */ }
+    setDrawerTab(tab);
+    setBoardOpen(open);
+  }
+
   const selectWork = useCallback((work: Work | null) => {
     boardManualOverrideRef.current = false;
     if (!work) {
@@ -532,7 +650,19 @@ export function App() {
       savedRoom !== undefined &&
       ((savedRoom === "main" && work.members.length >= 2) || work.members.includes(savedRoom));
     setActiveRoom(validSaved ? savedRoom : resolveDefaultRoom(work));
-    setBoardOpen(shouldAutoOpenBoard(work));
+    let saved = drawers.current.get(work.id);
+    if (!saved) {
+      try {
+        const value = JSON.parse(window.localStorage.getItem("myai:drawer:" + work.id) ?? "null");
+        if (typeof value?.open === "boolean" && ["timeline", "tree", "board", "files"].includes(value.tab)) {
+          saved = { tab: value.tab, open: value.open };
+        }
+      } catch { /* Use defaults for malformed or unavailable storage. */ }
+    }
+    boardManualOverrideRef.current = !!saved;
+    const auto = shouldAutoOpenBoard(work);
+    setBoardOpen(saved?.open ?? auto);
+    setDrawerTab(saved?.tab ?? (auto ? "board" : "timeline"));
   }, []);
 
   const loadWorks = useCallback(async () => {
@@ -554,7 +684,10 @@ export function App() {
     const needsFull = fullRefreshRoomRef.current === roomKey;
     const buffered = [...(pendingRoomMessages.current ?? [])];
     pendingRoomMessages.current = buffered;
-    const since = needsFull ? 0 : (lastMsgIdRef.current ?? 0);
+    // A receipt updates an existing id. Include outstanding messages when
+    // catching up after a websocket disconnect during turn/steer.
+    const pending = latestRoomMessages.current.find(m => m.work_id === workId && m.room === room && m.steering?.status === "pending");
+    const since = needsFull ? 0 : Math.min(lastMsgIdRef.current ?? 0, pending ? pending.id - 1 : Infinity);
     let history: Message[] = [];
     let complete = false;
     try {
@@ -598,12 +731,19 @@ export function App() {
   const runsMutationSeqRef = useRef<number>(0);
 
   const [liveRunsByWork, setLiveRunsByWork] = useState<Record<string, string[]>>({});
-  const applyRunList = useCallback((workRuns: readonly Run[], seqAtStart: number) => {
+  const applyRunList = useCallback((page: ApiResponse<"listRuns">, seqAtStart: number, preserveOlder = false) => {
+    const workRuns = page.runs;
     for (const r of workRuns) {
       if (TERMINAL_STATUSES.has(r.status)) {
         terminalRunStatusRef.current.set(r.id, r.status);
       }
     }
+    displayBuffer.hydrate(workRuns,terminalRunStatusRef.current);
+    setDisplay(displayBuffer.view());
+    // A reconnect may have missed the terminal websocket event.
+    const settled = new Set(workRuns.filter(r => TERMINAL_STATUSES.has(r.status)).map(r => r.id));
+    if (settled.size) setNotices(prev => prev.some(n => n.kind === "permission_denied" && settled.has(n.run_id))
+      ? prev.filter(n => n.kind !== "permission_denied" || !settled.has(n.run_id)) : prev);
     const targetWid = workRuns[0]?.work_id ?? activeWorkRef.current;
     if (targetWid) {
       const liveIds = workRuns
@@ -623,21 +763,68 @@ export function App() {
     }
     const isStaleSnapshot = seqAtStart < runsMutationSeqRef.current;
     setRuns((prev) => {
-      const normalized = workRuns.map((r) => {
+      const byId = new Map(prev.map(r => [r.id,r]));
+      const normalized = workRuns.map((incoming) => {
+        const previous = byId.get(incoming.id);
+        const r = reconcileActivity(incoming,previous,isStaleSnapshot);
         const terminal = terminalRunStatusRef.current.get(r.id);
-        return terminal && terminal !== r.status ? { ...r, status: terminal } : r;
+        if (terminal && terminal !== r.status) {
+          if (previous?.ended_at != null) return previous;
+          return { ...r, status: terminal };
+        }
+        // A late queued/starting page must not disable an already live turn.
+        if (isStaleSnapshot && previous?.status==="running" && (r.status === "starting" || r.status === "queued")) return previous;
+        return r;
       });
-      if (!isStaleSnapshot) return normalized;
       const incomingIds = new Set(normalized.map((r) => r.id));
-      const newerOnly = prev
+      const sameWorkPrev = prev
         .filter((r) => !incomingIds.has(r.id) && r.work_id === activeWorkRef.current)
         .map((r) => {
           const terminal = terminalRunStatusRef.current.get(r.id);
           return terminal && terminal !== r.status ? { ...r, status: terminal } : r;
         });
-      return [...newerOnly, ...normalized];
+      let merged: Run[];
+      if (!isStaleSnapshot && !preserveOlder) {
+        merged = normalized;
+      } else if (preserveOlder && !isStaleSnapshot) {
+        merged = [...normalized, ...sameWorkPrev];
+      } else {
+        merged = [...sameWorkPrev, ...normalized];
+      }
+      const nextTotal = Math.max(page.total, merged.length);
+      setRunsTotal(nextTotal);
+      setRunsHasMore(preserveOlder ? merged.length < nextTotal : page.has_more);
+      return merged;
     });
-  }, []);
+  }, [displayBuffer]);
+
+  const handleLoadMoreRuns = useCallback(async () => {
+    const workId = activeWorkRef.current;
+    if (!workId || loadingMoreRuns || !runsHasMore) return;
+    setLoadingMoreRuns(true);
+    try {
+      const finishedLoaded = runs.filter((r) => !LIVE_STATUSES.has(r.status)).length;
+      const page = await api.listRuns(workId, { limit: 200, offset: finishedLoaded });
+      if (activeWorkRef.current !== workId) return;
+      setRuns((prev) => {
+        const seen = new Set(prev.map((r) => r.id));
+        const additions = page.runs
+          .filter((r) => !seen.has(r.id))
+          .map((r) => {
+            const terminal = terminalRunStatusRef.current.get(r.id);
+            return terminal && terminal !== r.status ? { ...r, status: terminal } : r;
+          });
+        const merged = [...prev, ...additions];
+        setRunsTotal(Math.max(page.total, merged.length));
+        setRunsHasMore(page.has_more && merged.length < page.total);
+        return merged;
+      });
+    } catch (err) {
+      showError(err);
+    } finally {
+      setLoadingMoreRuns(false);
+    }
+  }, [loadingMoreRuns, runsHasMore, runs, showError]);
 
   const loadRoomData = useCallback(async (workId: string, room: RoomId, seq: number, isSingleMember: boolean) => {
     const runsSeqAtStart = runsMutationSeqRef.current;
@@ -694,10 +881,15 @@ export function App() {
     terminalRunStatusRef.current.clear();
     runsMutationSeqRef.current += 1;
     setSelectedQuoteIds([]);
+    showProposal(prev=>prev?.work===activeWorkId?prev:undefined);
+    focusPlan(prev=>prev?.work===activeWorkId?prev:undefined);
     setReviewMessage(null);setSelectedReview(null);setLocate((prev) => (prev && prev.work === activeWorkId ? prev : null));
     setBoardItems([]);
     setRuns([]);
-    setStreamBuffers(new Map());
+    setRunsTotal(0);
+    setRunsHasMore(false);
+    displayBuffer.begin(activeWorkId,true);
+    setDisplay(displayBuffer.view());
     setMainHasHistory(false);
     setMainMergeMessages([]);
     mainMergeLoadedWorkRef.current = null;
@@ -753,7 +945,7 @@ export function App() {
     if(!locate || locate.work!==activeWorkId) return;
     const el=document.getElementById(locate.id);
     if(el){el.scrollIntoView({block:"center"});el.focus({preventScroll:true});setLocate(null);}
-  },[locate,activeWorkId,activeRoom,messages,boardItems,boardOpen]);
+  },[locate,activeWorkId,activeRoom,messages,reviewFeed,boardItems,boardOpen]);
   const activeWorkMemberCount = activeWork?.members.length ?? 0;
   useEffect(() => {
     const seq = ++roomLoadSeqRef.current;
@@ -781,16 +973,32 @@ export function App() {
   // Live WebSocket subscription + work-scoped reconnect catch-up
   useEffect(() => {
     let wasDisconnected = false;
+    let textTimer: number | undefined;
+    const flushText = () => {
+      textTimer = undefined;
+      setDisplay(displayBuffer.view());
+    };
     const close = connectSocket(
       (event: WebSocketEvent) => {
-        notifyDesktop(event, settingsRef.current);
+        if(event.type==="phone_activity"){setSharing(event);return;}
+        notifyDesktop(event, settingsRef.current, () => settingsRef.current);
         if ((event.type === "run_status" && event.blind_group_id && event.work_id === activeWorkRef.current &&
             (event.status === "queued" || TERMINAL_STATUSES.has(event.status))) ||
             (event.type === "new_message" && event.message.work_id === activeWorkRef.current && event.message.intent === "quote"))
           refreshBlind(n => n + 1);
+        if (event.type==="task_plan_changed") {
+          void refreshInbox();
+          if (event.work_id===activeWorkRef.current) refreshPlans(n=>n+1);
+          return;
+        }
         if (event.type==="review_changed") {
           if(event.work_id===activeWorkRef.current) refreshReviews(n=>n+1);
           return;
+        }
+        if ((event.type==="message_updated" || event.type==="new_message") &&
+            event.message.work_id===activeWorkRef.current && (event.message.steering || event.message.choices_json)) {
+          if (event.message.choices_json) runsMutationSeqRef.current++;
+          setRuns(prev=>applyActivityMessage(prev,event.message));
         }
         if ((event.type==="message_updated" || event.type==="new_message") && event.message.choices_json) {
           if (event.message.work_id===activeWorkRef.current) refreshReviews(n=>n+1);
@@ -870,41 +1078,15 @@ export function App() {
           }
           return;
         }
-        if (event.type === "text_delta") {
-          if (event.work_id === activeWorkRef.current) {
-            setStreamBuffers((prev) => {
-              const next = new Map(prev);
-              next.set(event.run_id, (next.get(event.run_id) ?? "") + event.text);
-              return next;
-            });
-          }
-          return;
-        }
-        if (event.type === "run_activity") {
-          if (event.work_id === activeWorkRef.current) {
-            setRunActivities((prev) => {
-              const next = new Map(prev);
-              const existing = next.get(event.run_id) ?? [];
-              const item: RunActivityItem = {
-                kind: event.kind,
-                label: event.label,
-                ...(event.detail ? { detail: event.detail } : {}),
-              };
-              const last = existing.at(-1);
-              if (last && last.kind === item.kind && last.label === item.label && last.detail === item.detail) {
-                return prev;
-              }
-              const updated = last && last.kind === "reasoning" && item.kind === "reasoning"
-                ? [...existing.slice(0, -1), item]
-                : [...existing.slice(-11), item];
-              next.set(event.run_id, updated);
-              return next;
-            });
-          }
+        if (event.type==="context_compaction" || event.type==="run_progress" || event.type==="text_delta" || event.type==="run_activity") {
+          if(event.work_id!==activeWorkRef.current || terminalRunStatusRef.current.has(event.run_id)) return;
+          displayBuffer.push(event);
+          if(event.type==="text_delta") textTimer ??= window.setTimeout(flushText,50);
+          else setDisplay(displayBuffer.view());
           return;
         }
         if (event.type === "run_notice") {
-          if (event.kind === "permission_denied") return;
+          if (event.kind === "permission_denied" && terminalRunStatusRef.current.has(event.run_id)) return;
           if (event.work_id === activeWorkRef.current) {
             setNotices((prev) => [
               ...prev
@@ -914,6 +1096,7 @@ export function App() {
                       n.work_id === event.work_id &&
                       n.room === event.room &&
                       n.kind === event.kind &&
+                      (event.kind !== "permission_denied" || n.run_id === event.run_id) &&
                       n.text === event.text
                     ),
                 )
@@ -953,7 +1136,12 @@ export function App() {
           if (event.type === "usage_changed") return;
         }
         if (event.type === "run_status") {
-          void refreshInbox();
+          const dismissCurrentCompleted =
+            event.status === "completed" &&
+            document.visibilityState === "visible" &&
+            event.work_id === activeWorkRef.current &&
+            event.room === activeRoomRef.current;
+          void refreshInbox(dismissCurrentCompleted ? { dismissCurrentCompleted: true } : undefined);
           setLiveRunsByWork((prev) => {
             const wid = event.work_id;
             const current = prev[wid] ?? [];
@@ -975,23 +1163,15 @@ export function App() {
             );
           }
           if (!LIVE_STATUSES.has(event.status)) {
-            setStreamBuffers((prev) => {
-              if (!prev.has(event.run_id)) return prev;
-              const next = new Map(prev);
-              next.delete(event.run_id);
-              return next;
-            });
-            setRunActivities((prev) => {
-              if (!prev.has(event.run_id)) return prev;
-              const next = new Map(prev);
-              next.delete(event.run_id);
-              return next;
-            });
+            setNotices(prev => prev.filter(n => n.run_id !== event.run_id || n.kind !== "permission_denied"));
+            displayBuffer.end(event.run_id);
+            setDisplay(displayBuffer.view());
             if (event.work_id === activeWorkRef.current) refreshSnapshots(n => n + 1);
             void loadUsage(activeWorkRef.current);
             void loadQuotas(true, event.room !== "main" ? event.room : undefined);
             if (event.status === "failed" || event.status === "completed" || event.status === "usage_limit") {
               void loadHealth();
+              void refreshAgents();
             }
           }
           const targetWork = event.work_id;
@@ -1013,7 +1193,7 @@ export function App() {
             void api
               .listRuns(targetWork)
               .then((workRuns) => {
-                if (activeWorkRef.current === targetWork) applyRunList(workRuns, seqAtStart);
+                if (activeWorkRef.current === targetWork) applyRunList(workRuns, seqAtStart, true);
               })
               .catch(() => {});
           }
@@ -1021,15 +1201,19 @@ export function App() {
       },
       (connected) => {
         setWsConnected(connected);
+        if(connected)setSharing(undefined);
         if (!connected) {
           wasDisconnected = true;
           return;
         }
         if (wasDisconnected && activeWorkRef.current) {
           wasDisconnected = false;
+          displayBuffer.begin(activeWorkRef.current);
+          refreshPlans(n=>n+1);
           const workId = activeWorkRef.current;
           const room = activeRoomRef.current;
           void refreshInbox();
+          void refreshAgents();
           void loadUsage(workId);
           refreshSnapshots(n => n + 1);
           void syncMessages(workId, room).catch(showError);
@@ -1049,13 +1233,18 @@ export function App() {
         }
       },
     );
-    return close;
-  }, [loadUsage, syncMessages, showError, applyRunList, refreshInbox]);
+    return () => {
+      close();
+      window.clearTimeout(textTimer);
+      resetDesktopNotifications();
+    };
+  }, [loadUsage, refreshAgents, syncMessages, showError, applyRunList, refreshInbox, displayBuffer]);
 
-  const activeRuns = useMemo(() => runs.filter((r) => LIVE_STATUSES.has(r.status)), [runs]);
+  const activeRuns = useMemo(() => runs.filter((r) => r.work_id===activeWorkId && !r.input_msg_range?.startsWith("plan:") && LIVE_STATUSES.has(r.status)), [runs,activeWorkId]);
   const failedRuns = useMemo(() => {
     const latestByRoom = new Map<RoomId, Run>();
     for (const run of runs) {
+      if (run.input_msg_range?.startsWith("plan:")) continue;
       if (!latestByRoom.has(run.room)) latestByRoom.set(run.room, run);
     }
     return [...latestByRoom.values()].filter((r) => {
@@ -1084,10 +1273,10 @@ export function App() {
     const prevKey = prevRoomLocationRef.current;
     prevRoomLocationRef.current = key;
     if (prevKey && prevKey !== key) {
-      const seenFailedIds = inboxItemsRef.current
-        .filter((item) => item.kind === "failed" && item.work_id === activeWorkId && item.room === activeRoom)
+      const seenResultIds = inboxItemsRef.current
+        .filter((item) => isRunResult(item) && item.work_id === activeWorkId && item.room === activeRoom)
         .map((item) => item.id);
-      if (seenFailedIds.length > 0) dismissInboxIds(seenFailedIds);
+      if (seenResultIds.length > 0) dismissInboxIds(seenResultIds);
       if (inFlightInboxReqIdsRef.current.size > 0) {
         let maxReqId = 0;
         for (const id of inFlightInboxReqIdsRef.current) {
@@ -1187,18 +1376,25 @@ export function App() {
   };
 
   const lastForkMessage = messages.filter(m => m.work_id === activeWorkId && m.room === activeRoom && m.sender_kind !== "system").at(-1);
-  const forkFrom = async (messageId: number) => {
+  const forkFrom = async (messageId: number, sourceRoom:RoomId=activeRoom, opts?: { title?: string; includeSoloRooms?: string[] }) => {
     if (!activeWorkId || forkPending.current) return;
     const seq = roomLoadSeqRef.current;
     const stillHere = () => activeWorkRef.current === activeWorkId && activeRoomRef.current === activeRoom && roomLoadSeqRef.current === seq;
     forkPending.current = true;
     setForking(true);
     try {
-      const fork = await api.forkWork(activeWorkId, { room: activeRoom, upto_msg_id: messageId });
+      const cleanTitle = opts?.title?.trim() || undefined;
+      const includeSolo = opts?.includeSoloRooms?.length ? opts.includeSoloRooms : undefined;
+      const fork = await api.forkWork(activeWorkId, {
+        room: sourceRoom,
+        upto_msg_id: messageId,
+        ...(cleanTitle ? { title: cleanTitle } : {}),
+        ...(includeSolo ? { include_solo_rooms: includeSolo } : {}),
+      });
       setWorks(prev => [fork, ...prev.filter(work => work.id !== fork.id)]);
       if (stillHere()) {
         selectWork(fork);
-        setActiveRoom(activeRoom);
+        setActiveRoom(sourceRoom);
         setErrorBanner(null);
       }
     } catch (error) {
@@ -1209,20 +1405,30 @@ export function App() {
     }
   };
 
-  const handleCompactRoom = async (summary?: string) => {
+  const handleCompactRoom = async (summary?: string, revision?: string, smart?: HandoffScope) => {
     if (!activeWorkId || compactPending.current) return;
     const workId = activeWorkId;
     const room = activeRoom;
     compactPending.current = true;
     setCompacting(true);
     try {
-      const res = await api.compactRoom(workId, room, summary);
+      if (!revision) {
+        const preview = await api.previewCompactRoom(workId, room);
+        if (activeWorkRef.current === workId && activeRoomRef.current === room) {
+          setHandoff({ workId, room, ...preview, initial: summary || preview.summary });
+        }
+        return;
+      }
+      const res = await api.compactRoom(workId, room, summary, revision, smart);
       if (activeWorkRef.current === workId && activeRoomRef.current === room) {
-        setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+        setHandoff(undefined);
+        setMessages(prev => mergeMessages(prev, [res.message]));
         setErrorBanner(null);
       }
     } catch (error) {
-      if (activeWorkRef.current === workId) showError(error);
+      if (revision) {
+        setHandoff(prev => prev?.revision === revision ? { ...prev, error: error instanceof Error ? error.message : String(error) } : prev);
+      } else if (activeWorkRef.current === workId && activeRoomRef.current === room) showError(error);
     } finally {
       compactPending.current = false;
       setCompacting(false);
@@ -1232,6 +1438,9 @@ export function App() {
   const handleDeleteWork = async (workId: string) => {
     try {
       await api.deleteWork(workId);
+      drawers.current.delete(workId);
+      forgetEditor(workId);
+      try { window.localStorage.removeItem("myai:drawer:" + workId); } catch { /* optional */ }
       if (lastRoomByWorkRef.current && workId in lastRoomByWorkRef.current) {
         delete lastRoomByWorkRef.current[workId];
         persistLastRooms(lastRoomByWorkRef.current);
@@ -1381,12 +1590,28 @@ export function App() {
   const writePolicyChainRef = useRef<Map<string, Promise<unknown>>>(new Map());
   const confirmedWritePolicyRef = useRef<Map<string, WritePolicy>>(new Map());
 
+  const setDecisionReminder = async (messageId:number,hidden:boolean) => {
+    if (!activeWorkId) return;
+    const work=activeWorkId;
+    try {
+      const updated=await api.decisionReminder(work,messageId,hidden);
+      if(activeWorkRef.current!==work) return;
+      runsMutationSeqRef.current++;
+      setRuns(prev=>applyActivityMessage(prev,updated));
+      refreshReviews(n=>n+1);
+      void refreshInbox();
+      if(activeRoomRef.current===updated.room) setMessages(prev=>prev.map(m=>
+        m.id===messageId && !m.chosen_choice_id ? updated : m));
+    } catch (e) { if(activeWorkRef.current===work) showError(e); }
+  };
+
   const handleChoose = async (messageId: number, choiceId: string) => {
     if (!activeWorkId) return;
     const workId = activeWorkId;
     const currentRoom = activeRoom;
     try {
       const chosen = await api.choose(workId, messageId, choiceId);
+      if (chosen && activeWorkRef.current===workId) setRuns(prev=>applyActivityMessage(prev,chosen));
       if (chosen?.navigate_room && activeWorkRef.current === workId && activeRoomRef.current === currentRoom) {
         setActiveRoom(chosen.navigate_room);
       } else if (choiceId.startsWith("perm_retry_work:")) {
@@ -1433,12 +1658,12 @@ export function App() {
     return () => { current = false; };
   }, [activeWorkId, activeRoom, wsConnected]);
 
-  const handleBlindAction = async (group: string, run?: string, published = false) => {
+  const handleBlindAction = async (group: string, run?: string, published = false,cross=false) => {
     if (!activeWorkId) return;
     try {
       if (run) await api.retryBlind(activeWorkId, run, published);
       else {
-        await api.publishBlind(activeWorkId, group);
+        await api.publishBlind(activeWorkId, group,cross);
         if (activeWorkRef.current === activeWorkId) setActiveRoom("main");
       }
     } catch (error) {
@@ -1455,11 +1680,11 @@ export function App() {
     }
   };
 
-  const handleQuoteToMain = async (sourceMsgIds: number[], targets: AgentId[]): Promise<boolean> => {
+  const handleQuoteToMain = async (sourceMsgIds: number[], targets: AgentId[], excerpt?: string): Promise<boolean> => {
     if (!activeWorkId) return false;
     const workId = activeWorkId;
     try {
-      await api.quote(workId, sourceMsgIds, targets);
+      await api.quote(workId, sourceMsgIds, targets, excerpt);
       if (activeWorkRef.current !== workId) return false;
       setActiveRoom("main");
       setErrorBanner(null);
@@ -1553,6 +1778,56 @@ export function App() {
     }
   };
 
+  const islandReviews=useIslandReviews(wsConnected && globalSettings.desktopIsland?.mode==="live"?activeWork?.id:undefined,planEpoch);
+  useIsland({options:globalSettings.desktopIsland,en:globalSettings.uiLanguage==="en",online:wsConnected,reviews:islandReviews?.count,
+    work:activeWork?.id,agents:workMemberAgents,runs,quotas:quotaMap,inbox:visibleInboxItems},message=>{
+    if(message==="tree"){
+      if(!activeWorkId||!wsConnected||globalSettings.desktopIsland?.mode!=="live")return;
+      if(document.querySelector("dialog[open]"))return;
+      setInboxOpen(false);
+      setSettingsView(prev=>prev.open&&prev.tab==="usage"?{...prev,open:false}:prev);
+      chooseDrawer(activeWorkId,"tree",true);
+      focusPlan(islandReviews?.jump??latestResult(activeWorkId,activeRoom,runs));
+      return;
+    }
+    if(message==="inbox"){setInboxWork(activeWorkId);setInboxOpen(true);void refreshInbox();return;}
+    if(message==="usage"){
+      setInboxOpen(false);
+      setSettingsView(prev=>({open:true,tab:"usage",agentId:null,usageIntent:(prev.usageIntent??0)+1}));
+      void loadUsage(activeWorkId);return;
+    }
+    if(message==="unavailable")setErrorBanner(globalSettings.uiLanguage==="en"?"Could not open the floating island.":"无法打开桌面灵动岛，请检查桌面版资源。");
+    const prefs=globalSettings.desktopIsland;
+    if(prefs && prefs.mode!=="off")void handleSaveGlobalSettings({desktopIsland:{...prefs,mode:"off"}});
+  },works,id=>{
+    const target=works.find(w=>w.id===id);
+    if(!target || id===activeWorkId || document.querySelector("dialog[open]"))return;
+    setInboxOpen(false);
+    selectWork(target);
+  },{
+    planEpoch,
+    allAgents:agents,
+    onJump:target=>{
+      if(document.querySelector("dialog[open]"))return;
+      const w=works.find(x=>x.id===target.workId);
+      if(!w)return;
+      setInboxOpen(false);
+      setSettingsView(prev=>prev.open?{...prev,open:false}:prev);
+      if(w.id!==activeWorkId)selectWork(w);
+      if(target.kind==="review"){
+        chooseDrawer(w.id,"tree",true);
+        focusPlan({work:w.id,revision:target.revision,step:target.stepId});
+      }else if(target.kind==="message"){
+        setActiveRoom(target.room);
+        if(target.messageId!=null)setLocate({work:w.id,id:"message-"+target.messageId});
+      }
+    },
+    onAnswered:(workId,room)=>{
+      void refreshInbox();
+      if(workId===activeWorkId && room===activeRoom)void syncMessages(workId,room);
+    },
+  });
+
   const writeModelCatalog = async (agentId: AgentId, write: () => Promise<ModelOption[]>) => {
     const pending = pendingModelWrites.current;
     if (pending.has(agentId)) throw new Error(t.modelListSavePending);
@@ -1568,23 +1843,12 @@ export function App() {
     }
   };
 
-  const handleUpdateAgent = async (
-    agentId: AgentId,
-    body: {
-      enabled?: boolean;
-      label?: string;
-      trustFingerprint?: string | null;
-      allowWorkspaceFiles?: boolean;
-      allowClientPlugins?: boolean;
-      allowAutoParticipate?: boolean;
-      defaultModel?: string | null;
-      defaultEffort?: AgentInfo["default_effort"];
-      models?: ModelOption[];
-    },
-  ) => {
+  const handleUpdateAgent = async (agentId: AgentId, body: UpdateAgentPayload) => {
     const update = async () => {
       const updated = await api.updateAgent(agentId, body);
-      setAgents(prev => prev.map(agent => agent.agent_id === agentId ? updated : agent));
+      // Renaming one member can invalidate another member's alias.
+      if (body.label !== undefined) await loadAgents();
+      else setAgents(prev => prev.map(agent => agent.agent_id === agentId ? updated : agent));
     };
     const models = body.models;
     if (models !== undefined) {
@@ -1911,6 +2175,12 @@ export function App() {
 
   return (
     <I18nProvider lang={globalSettings.uiLanguage}>
+    {handoff && handoff.workId === activeWorkId && handoff.room === activeRoom && (
+      <CompactDialog initial={handoff.initial} draft={handoff.summary} count={handoff.compacted_count}
+        messages={messages} pending={compacting} error={handoff.error} onCancel={() => setHandoff(undefined)}
+        context={{workId:handoff.workId,room:handoff.room,revision:handoff.revision,agents:workMemberAgents}}
+        onConfirm={(value,smart) => void handleCompactRoom(value, handoff.revision, smart)} />
+    )}
     {onboardingOpen && <OnboardingModal saving={savingSettings} saveError={settingsError} onOpenGuide={() => setGuideOpen(true)} onEnter={async () => {
       if (globalSettings.onboardingCompleted || await handleSaveGlobalSettings({onboardingCompleted:true})) {
         setFirstLaunch(false);
@@ -1925,75 +2195,104 @@ export function App() {
         action:() => setActiveRoom(room),
       })) : []),
     ]} />}
-    <div className={`flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] ${resizingPane ? "select-none cursor-col-resize" : ""}`}>
-      <Sidebar
-        width={sidebarWidth}
-        works={works}
-        activeWorkId={activeWorkId}
-        runningWorkIds={runningWorkIds}
-        unreadWorkIds={unreadWorkIds}
-        mentionedWorkIds={mentionedWorkIds}
-        agents={agents}
-        healthMap={healthMap}
-        quotaMap={quotaMap}
-        refreshingHealth={refreshingHealth}
-        refreshingQuotas={refreshingQuotas}
-        globalSettings={globalSettings}
-        onSelectWork={(id) => {
-          const target = works.find((w) => w.id === id) ?? null;
-          selectWork(target);
-        }}
-        onCreateWork={handleCreateWork}
-        onDeleteWork={handleDeleteWork}
-        onRenameWork={async (id, title) => {
-          const updated = await api.updateWork(id, { title });
-          setWorks((prev) => prev.map((w) => (w.id === updated.id ? { ...w, title: updated.title } : w)));
-        }}
-        onRefreshHealth={() => { void loadHealth(); void loadQuotas(true); }}
-        onOpenSettings={() => {
-          setSettingsView({ open: true, tab: "general", agentId: null });
-          void loadUsage(activeWorkId);
-        }}
-        onOpenInbox={() => {
-          setInboxOpen(true);
-          void refreshInbox();
-        }}
-        inboxCount={visibleInboxItems.length}
-        onSelectEngine={(id) => {
-          setSettingsView({ open: true, tab: "engines", agentId: id, engineOnly:true });
-          void loadUsage(activeWorkId);
-        }}
-      />
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label={t.resizeSidebarHint}
-        aria-valuenow={sidebarWidth}
-        aria-valuemin={200}
-        aria-valuemax={360}
-        tabIndex={0}
-        data-resize-handle="sidebar"
-        title={t.resizeSidebarHint}
-        onPointerDown={(e) => startResize("sidebar", e)}
-        onDoubleClick={() => {
-          setSidebarWidth(248);
-          try { window.localStorage.setItem("myai:sidebarWidth", "248"); } catch { /* ignore */ }
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-            e.preventDefault();
-            const delta = e.key === "ArrowRight" ? 16 : -16;
-            const next = clampSidebar(sidebarWidth + delta, boardWidth, boardOpen);
-            setSidebarWidth(next);
-            try { window.localStorage.setItem("myai:sidebarWidth", String(next)); } catch { /* ignore */ }
-          }
-        }}
-        className={`group relative z-10 w-1.5 shrink-0 cursor-col-resize transition-colors ${
-          resizingPane === "sidebar" ? "bg-[var(--accent-primary)]/35" : "hover:bg-[var(--accent-primary)]/25"
-        }`}
-      />
+    <div data-workbench-overlay={overlay || undefined} data-rooms-open={showRooms} data-sidebar-collapsed={sidebarCollapsed || undefined} className={`workspace-shell flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] ${resizingPane ? "select-none cursor-col-resize" : ""}`}>
+      {showRooms && <button className="rooms-shade" aria-label={globalSettings.uiLanguage==="en"?"Close rooms":"收起房间列表"} onClick={()=>setShowRooms(false)}/>}
+      {!sidebarCollapsed && (
+        <>
+          <Sidebar
+            width={sidebarWidth}
+            works={works}
+            activeWorkId={activeWorkId}
+            runningWorkIds={runningWorkIds}
+            unreadWorkIds={unreadWorkIds}
+            mentionedWorkIds={mentionedWorkIds}
+            agents={agents}
+            healthMap={healthMap}
+            quotaMap={quotaMap}
+            refreshingHealth={refreshingHealth}
+            refreshingQuotas={refreshingQuotas}
+            globalSettings={globalSettings}
+            onSelectWork={(id) => {
+              const target = works.find((w) => w.id === id) ?? null;
+              selectWork(target);
+            }}
+            onCreateWork={handleCreateWork}
+            onDeleteWork={handleDeleteWork}
+            onRenameWork={async (id, title) => {
+              const updated = await api.updateWork(id, { title });
+              setWorks((prev) => prev.map((w) => (w.id === updated.id ? { ...w, title: updated.title } : w)));
+            }}
+            onRefreshHealth={() => { void refreshAgents(); void loadHealth(); void loadQuotas(true); }}
+            onOpenSettings={() => {
+              setSettingsView({ open: true, tab: "general", agentId: null });
+              void refreshAgents();
+              void loadUsage(activeWorkId);
+            }}
+            onOpenBrief={setBrief}
+            onOpenInbox={() => {
+              setInboxWork(null);setInboxOpen(true);
+              void refreshInbox();
+            }}
+            inboxCount={visibleInboxItems.length}
+            onSelectEngine={(id) => {
+              setSettingsView({ open: true, tab: "engines", agentId: id, engineOnly:true });
+              void refreshAgents();
+              void loadUsage(activeWorkId);
+            }}
+            onToggleCollapse={toggleSidebar}
+          />
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t.resizeSidebarHint}
+            aria-valuenow={sidebarWidth}
+            aria-valuemin={200}
+            aria-valuemax={360}
+            tabIndex={0}
+            data-resize-handle="sidebar"
+            title={t.resizeSidebarHint}
+            onPointerDown={(e) => startResize("sidebar", e)}
+            onDoubleClick={() => {
+              setSidebarWidth(defaultRailWidth());
+              try { window.localStorage.removeItem("myai:sidebarWidth"); } catch { /* ignore */ }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                e.preventDefault();
+                const delta = e.key === "ArrowRight" ? 16 : -16;
+                const next = clampSidebar(sidebarWidth + delta, boardWidth, boardOpen);
+                setSidebarWidth(next);
+                try { window.localStorage.setItem("myai:sidebarWidth", String(next)); } catch { /* ignore */ }
+              }
+            }}
+            className={`group relative z-10 w-1.5 shrink-0 cursor-col-resize transition-colors ${
+              resizingPane === "sidebar" ? "bg-[var(--accent-primary)]/35" : "hover:bg-[var(--accent-primary)]/25"
+            }`}
+          />
+        </>
+      )}
 
       <main className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+        {!activeWork && sidebarCollapsed && (
+          <div className="flex items-center px-4 pt-3">
+            <button
+              type="button"
+              data-toggle-sidebar="expand"
+              onClick={toggleSidebar}
+              title={globalSettings.uiLanguage === "en" ? "Expand sidebar" : "展开左侧栏"}
+              aria-label={globalSettings.uiLanguage === "en" ? "Expand sidebar" : "展开左侧栏"}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+            >
+              <PanelLeftOpen size={15} />
+              <span>{globalSettings.uiLanguage === "en" ? "Show sidebar" : "展开左侧栏"}</span>
+            </button>
+          </div>
+        )}
+        <button type="button" className="rooms-toggle" onClick={()=>setShowRooms(true)} aria-expanded={showRooms}>
+          <Menu size={15}/>{globalSettings.uiLanguage==="en"?"Works and rooms":"工作与房间"}
+        </button>
+        {sharing?.active && <PhoneBanner info={sharing} connected={wsConnected}
+          work={works.find(w=>w.id===sharing.work_id)??activeWork??works[0]}/>}
         {(errorBanner || (!settingsView.open && settingsError)) && (
           <div className="flex items-center justify-between border-b border-[var(--status-err-border)] bg-[var(--status-err-bg)] px-5 py-2 text-[12.5px] text-[var(--status-err)]">
             <span role="alert">{errorBanner || settingsError}</span>
@@ -2020,6 +2319,8 @@ export function App() {
               }}
               work={activeWork}
               activeRoom={activeRoom}
+              sidebarCollapsed={sidebarCollapsed}
+              onToggleSidebar={toggleSidebar}
               allAgents={agents}
               healthMap={healthMap}
               runningRooms={runningRooms}
@@ -2027,6 +2328,7 @@ export function App() {
               mentionedRooms={mentionedRooms}
               wsConnected={wsConnected}
               boardOpen={boardOpen}
+              drawerLabel={{timeline:t.drawerTabTimeline,tree:t.drawerTabTree,board:t.drawerTabBoard,files:t.drawerTabFiles}[drawerTab]}
               pendingProposalCount={pendingProposalCount}
               mainHasHistory={mainHasHistory}
               onSelectRoom={setActiveRoom}
@@ -2054,8 +2356,7 @@ export function App() {
                 }
               }}
               onToggleBoard={() => {
-                boardManualOverrideRef.current = true;
-                setBoardOpen((v) => !v);
+                chooseDrawer(activeWork.id, drawerTab, !boardOpen);
               }}
               onOpenSnapshots={() => { setTargetSnapshot(null); setSnapshotsOpen(true); }}
               onOpenLedger={() => setLedgerOpen(true)}
@@ -2065,20 +2366,32 @@ export function App() {
               snapshots={workSnapshots} agents={agents} proposals={boardItems.filter(p=>p.work_id===activeWork.id)}
               onDiff={id=>{setTargetSnapshot(id);setSnapshotsOpen(true);}} onReview={locateReview}
               onDecision={d=>{setActiveRoom(d.room);setLocate({work:activeWork.id,id:"message-"+d.id});}}
-              onBoard={id=>{boardManualOverrideRef.current=true;setBoardOpen(true);setLocate({work:activeWork.id,id:"board-item-"+id});}}/>
+              onHideDecision={id=>void setDecisionReminder(id,true)}
+              onBoard={id=>{chooseDrawer(activeWork.id, "board", true);setLocate({work:activeWork.id,id:"board-item-"+id});}}/>
             <ChatPane key={JSON.stringify([activeWorkId,activeRoom])}
               showAuditBadges={globalSettings.showAuditBadges}
               workTitle={activeWork.title}
               workRootPath={activeWork.root_path}
               room={activeRoom}
               messages={messages}
+              locateId={locate?.work === activeWorkId ? locate.id : undefined}
+              onPlanProposal={id=>{chooseDrawer(activeWork.id,"tree",true);showProposal({work:activeWork.id,id});}}
+              onLocateMessage={id => setLocate({ work: activeWork.id, id: "message-" + id })}
               blindGroups={blindFeed?.work === activeWork.id ? blindFeed.groups : []}
               blindGroupsLoaded={blindFeed?.work === activeWork.id}
-              onBlindAction={handleBlindAction} allRuns={runs}
+              onEditProof={async(group,index,override)=>{
+                const work=activeWork.id;
+                try{ await api.editProof(work,group,index,override);refreshBlind(n=>n+1); }
+                catch(error){if(activeWorkRef.current===work)showError(error);}
+              }} onBlindAction={handleBlindAction} allRuns={runs}
               activeRuns={activeRuns}
               failedRuns={failedRuns}
-              streamBuffers={streamBuffers}
-              runActivities={runActivities}
+              onRecoveryChecks={()=>recover(activeWork.id)}
+              streamBuffers={display.text}
+              runProgress={display.progress}
+              runActivities={display.activities}
+              lastActivityAt={display.lastAt}
+              connected={wsConnected}
               notices={notices}
               agents={agents}
               memberAgents={workMemberAgents}
@@ -2092,6 +2405,7 @@ export function App() {
               }
               onClearQuoteIds={() => setSelectedQuoteIds([])}
               onChoose={handleChoose}
+              onRestoreDecision={id=>void setDecisionReminder(id,false)}
               onReplyToChoiceCard={async (agentId, replyText) => {
                 if (!activeWork) return;
                 const access: "read" | "write" = activeWork.write_policy === "read_only" ? "read" : "write";
@@ -2116,7 +2430,15 @@ export function App() {
               reviews={feed?.reviews} currentHead={feed?.current_head} onRequestReview={setReviewMessage} onReviewSaved={reviewSaved}
               snapshots={workSnapshots}
               onOpenDiff={id => { setTargetSnapshot(id); setSnapshotsOpen(true); }}
-              onFork={forkFrom}
+              onFork={(msgId) => {
+                if (activeRoom === "main" && activeWork.members.length > 0) {
+                  setForkTitle("");
+                  setForkSoloRooms([]);
+                  setForkModal({ messageId: msgId, room: activeRoom });
+                } else {
+                  void forkFrom(msgId);
+                }
+              }}
               forking={forking}
               retracting={retracting}
               onRetract={(msgId) => {
@@ -2126,8 +2448,18 @@ export function App() {
                 setRetracting(true);
                 void api
                   .retractMessage(workId, targetRoom, msgId)
-                  .then(async (res) => {
+                  .then(async (result) => {
                     if (activeWorkRef.current !== workId || activeRoomRef.current !== targetRoom) return;
+                    let res = result;
+                    if (result.preview) {
+                      const { token, additional, replies } = result.preview;
+                      const warning = globalSettings.uiLanguage === "en"
+                        ? `Also delete ${additional} later message(s), including ${replies} AI reply/replies? This cannot be undone.`
+                        : `除了你选中的这条，还会永久删除后续 ${additional} 条消息，其中包括 ${replies} 条 AI 回复。确定撤回吗？`;
+                      if (!window.confirm(warning)) return;
+                      res = await api.retractMessage(workId, targetRoom, msgId, token);
+                      if (activeWorkRef.current !== workId || activeRoomRef.current !== targetRoom) return;
+                    }
                     setNotices((prev) => prev.filter((n) => n.room !== targetRoom));
                     setErrorBanner(null);
                     const docRe = /\[附带文档：([^\]]+)（((?:共|来自)[^）]+)）\]\r?\n(`{3,})([^\r\n]*)\r?\n([\s\S]*?)\r?\n\3(?=\r?\n|$)/g;
@@ -2226,10 +2558,11 @@ export function App() {
                   .finally(() => setRetracting(false));
               }}
               onQuoteToMain={handleQuoteToMain}
-              onForwardToSolo={async (msg, target) => {
+              onForwardToSolo={async (msg, target, customExcerpt) => {
                 if (!activeWork) return;
                 const workId = activeWork.id;
-                const excerpt = msg.content_md.length > 6000 ? msg.content_md.slice(0, 6000) + "\n…（已截断）" : msg.content_md;
+                const rawText = customExcerpt ?? msg.content_md;
+                const excerpt = rawText.length > 6000 ? rawText.slice(0, 6000) + "\n…（已截断）" : rawText;
                 const sourceLabel =
                   msg.room === "main"
                     ? "公共圆桌"
@@ -2250,14 +2583,169 @@ export function App() {
                 setActiveRoom(target);
               }}
               onOpenSoloRoom={(targetRoom) => setActiveRoom(targetRoom)}
+              onAvatarClick={(agentId, rect) => {
+                if (agents.some((a) => a.agent_id === agentId)) setMemberCard({ agentId, rect });
+              }}
               onSaveAsSkill={setSaveSkillDraft}
               onDismissNotice={(id) => setNotices((prev) => prev.filter((n) => n.id !== id))}
               onOpenGuide={() => setGuideOpen(true)}
             />
+            {forkModal && (
+              <div
+                className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+                onClick={() => !forking && setForkModal(null)}
+              >
+                <div
+                  role="dialog"
+                  aria-label={globalSettings.uiLanguage === "en" ? "Fork options" : "分叉选项"}
+                  data-fork-dialog=""
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-4 text-[13px] text-[var(--text-primary)] shadow-[0_18px_48px_rgba(0,0,0,0.35)]"
+                >
+                  <h3 className="text-[15px] font-semibold">
+                    {globalSettings.uiLanguage === "en" ? "Fork from roundtable" : "从圆桌创建分支"}
+                  </h3>
+                  <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
+                    {globalSettings.uiLanguage === "en"
+                      ? "Copies roundtable messages up to this point and active blackboard items."
+                      : "将复制截至本条消息的圆桌记录及有效黑板条目。"}
+                  </p>
+                  <label className="mt-3 block">
+                    <span className="text-[12px] text-[var(--text-secondary)]">
+                      {globalSettings.uiLanguage === "en" ? "Branch title (optional)" : "分支名称（可选）"}
+                    </span>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={forkTitle}
+                      onChange={(e) => setForkTitle(e.target.value)}
+                      placeholder={activeWork.title + t.forkTitleSuffix}
+                      className="mt-1 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                    />
+                  </label>
+                  <div className="mt-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                        {globalSettings.uiLanguage === "en"
+                          ? "Also carry solo room history (skips unpublished blind answers)"
+                          : "同时带出指定成员的单间历史（跳过未公开盲答）"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allIds = workMemberAgents.map((a) => a.agent_id);
+                          setForkSoloRooms((prev) => (prev.length === allIds.length ? [] : allIds));
+                        }}
+                        className="shrink-0 text-[11.5px] font-medium text-[var(--accent-primary)] hover:underline"
+                      >
+                        {forkSoloRooms.length === workMemberAgents.length
+                          ? (globalSettings.uiLanguage === "en" ? "Clear" : "清空")
+                          : (globalSettings.uiLanguage === "en" ? "Select all" : "全选成员")}
+                      </button>
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {workMemberAgents.map((agent) => {
+                        const checked = forkSoloRooms.includes(agent.agent_id);
+                        return (
+                          <label
+                            key={agent.agent_id}
+                            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] transition ${
+                              checked
+                                ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium"
+                                : "border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-secondary)]"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                setForkSoloRooms((prev) =>
+                                  e.target.checked
+                                    ? [...new Set([...prev, agent.agent_id])]
+                                    : prev.filter((id) => id !== agent.agent_id),
+                                );
+                              }}
+                            />
+                            <span>{agent.label}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="mt-4 flex justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={forking}
+                      onClick={() => setForkModal(null)}
+                      className="rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                    >
+                      {globalSettings.uiLanguage === "en" ? "Cancel" : "取消"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={forking}
+                      onClick={() => {
+                        const target = forkModal;
+                        const titleVal = forkTitle;
+                        const soloVal = forkSoloRooms;
+                        setForkModal(null);
+                        void forkFrom(target.messageId, target.room, { title: titleVal, includeSoloRooms: soloVal });
+                      }}
+                      className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:opacity-90 disabled:opacity-60"
+                    >
+                      {forking ? t.forking : (globalSettings.uiLanguage === "en" ? "Create branch" : "创建分支")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+            {memberCard && (() => {
+              const cardAgent = agents.find((a) => a.agent_id === memberCard.agentId);
+              if (!cardAgent) return null;
+              return (
+                <MemberCardPopover
+                  anchor={memberCard}
+                  agent={cardAgent}
+                  work={activeWork}
+                  activeRoom={activeRoom}
+                  running={activeRuns.some((r) => r.work_id === activeWork.id && r.agent_id === cardAgent.agent_id)}
+                  models={modelCatalogs.get(cardAgent.agent_id)?.models ?? []}
+                  onUpdateOverride={async (agentId, patch) => {
+                    const current = activeWork.agent_overrides ?? {};
+                    const prevEntry = current[agentId] ?? {};
+                    const nextEntry: { model?: string | null; effort?: AgentInfo["default_effort"] } = {
+                      ...prevEntry,
+                      ...(patch.defaultModel !== undefined ? { model: patch.defaultModel } : {}),
+                      ...(patch.defaultEffort !== undefined ? { effort: patch.defaultEffort } : {}),
+                    };
+                    if (nextEntry.model == null) delete nextEntry.model;
+                    if (nextEntry.effort == null) delete nextEntry.effort;
+                    const nextOverrides = { ...current };
+                    if (nextEntry.model == null && nextEntry.effort == null) delete nextOverrides[agentId];
+                    else nextOverrides[agentId] = nextEntry;
+                    const updated = await api.updateWork(activeWork.id, { agent_overrides: nextOverrides });
+                    setWorks((prev) =>
+                      prev.map((w) => (w.id === updated.id ? { ...w, agent_overrides: updated.agent_overrides } : w)),
+                    );
+                  }}
+                  onMention={(agentId) => {
+                    if (!activeQueueKey) return;
+                    const prev = draftsByRoomRef.current[activeQueueKey] ?? "";
+                    const token = "@" + agentId + " ";
+                    draftsByRoomRef.current[activeQueueKey] = prev.includes("@" + agentId)
+                      ? prev
+                      : (prev ? `${prev.trimEnd()} ${token}` : token);
+                    setComposerMentionNonce((n) => n + 1);
+                  }}
+                  onOpenSolo={(agentId) => setActiveRoom(agentId)}
+                  onClose={() => setMemberCard(null)}
+                />
+              );
+            })()}
             <Composer
               sendShortcut={globalSettings.sendShortcut}
               workId={activeWork.id}
-              key={"composer:" + activeWork.id + ":" + activeRoom}
+              key={"composer:" + activeWork.id + ":" + activeRoom + ":" + composerMentionNonce}
               initialDraft={activeQueueKey ? (draftsByRoomRef.current[activeQueueKey] ?? "") : ""}
               onDraftChange={(val) => {
                 if (!activeQueueKey) return;
@@ -2328,6 +2816,24 @@ export function App() {
               healthMap={healthMap}
               sending={sending}
               hasActiveRuns={activeRoomHasRuns}
+              roomRuns={activeRuns.filter(r => r.work_id === activeWork.id && r.room === activeRoom)}
+              onSteer={async (runId, content, requestId, imageIds) => {
+                const workId = activeWork.id;
+                setSending(true);
+                setErrorBanner(null);
+                try {
+                  const message = await api.steerRun({ work_id: workId, room: activeRoom, run_id: runId,
+                    content_md: content, request_id: requestId, ...(imageIds?.length && {image_ids:imageIds}) });
+                  if (activeWorkRef.current === workId && activeRoomRef.current === activeRoom) {
+                    pendingRoomMessages.current?.push(message);
+                    setMessages(prev => mergeMessages(prev, [message]));
+                  }
+                  return true;
+                } catch (error) {
+                  if (activeWorkRef.current === workId && activeRoomRef.current === activeRoom) showError(error);
+                  return false;
+                } finally { setSending(false); }
+              }}
               queuedMessages={currentRoomQueue}
               sendingQueueId={sendingQueueId}
               canSendQueuedItem={canSendQueuedItemNow}
@@ -2460,8 +2966,7 @@ export function App() {
               onCompact={!compacting ? (summary) => void handleCompactRoom(summary) : undefined}
               onSend={handleSend}
               onToggleBoard={() => {
-                boardManualOverrideRef.current = true;
-                setBoardOpen((v) => !v);
+                chooseDrawer(activeWork.id, "board", !boardOpen || drawerTab !== "board");
               }}
               onOpenSnapshots={activeWork.root_path ? () => { setTargetSnapshot(null); setSnapshotsOpen(true); } : undefined}
               onOpenLedger={() => setLedgerOpen(true)}
@@ -2503,15 +3008,8 @@ export function App() {
             />
             <WorkUsageBar
               rows={usageSummary?.workId === activeWork.id ? usageSummary.work : null}
-              latestRun={latestRoomRun}
-              latestRunLabel={
-                latestRoomRun
-                  ? (agents.find((a) => a.agent_id === latestRoomRun.agent_id)?.label ?? latestRoomRun.agent_id)
-                  : undefined
-              }
-              compactedAfterLatestRun={compactedAfterLatestRun}
-              compacting={compacting}
-              onCompact={() => void handleCompactRoom()}
+              compacting={display.compacting.size>0 && runs.some(r=>
+                r.work_id===activeWork.id && r.room===activeRoom && display.compacting.has(r.id))}
               onOpen={() => setSettingsView({ open: true, tab: "usage", agentId: null })}
             />
           </>
@@ -2532,41 +3030,44 @@ export function App() {
             aria-label={t.resizeBoardHint}
             aria-valuenow={boardWidth}
             aria-valuemin={240}
-            aria-valuemax={440}
+            aria-valuemax={maxBoard}
             tabIndex={0}
             data-resize-handle="board"
+            style={overlay ? {right:Math.min(boardWidth,viewport-6)} : undefined}
             title={t.resizeBoardHint}
             onPointerDown={(e) => startResize("board", e)}
-            onDoubleClick={() => {
-              setBoardWidth(304);
-              try { window.localStorage.setItem("myai:boardWidth", "304"); } catch { /* ignore */ }
-            }}
+            onDoubleClick={() => setBoardWidth(undefined)}
             onKeyDown={(e) => {
-              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-                e.preventDefault();
-                const delta = e.key === "ArrowLeft" ? 16 : -16;
-                const next = clampBoard(boardWidth + delta, sidebarWidth);
-                setBoardWidth(next);
-                try { window.localStorage.setItem("myai:boardWidth", String(next)); } catch { /* ignore */ }
-              }
+              if (!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) return;
+              e.preventDefault();
+              const candidate=e.key==="End" ? maxBoard : e.key==="Home" ? 240 :
+                boardWidth+(e.key==="ArrowLeft" ? 16 : -16);
+              setBoardWidth(clampBoard(candidate));
             }}
             className={`group relative z-10 w-1.5 shrink-0 cursor-col-resize transition-colors ${
               resizingPane === "board" ? "bg-[var(--accent-primary)]/35" : "hover:bg-[var(--accent-primary)]/25"
             }`}
           />
           <WorkbenchDrawer
+            planEpoch={planEpoch}
             width={boardWidth}
+            onTreeColumns={setTreeColumns}
             activeTab={drawerTab}
-            onChangeTab={setDrawerTab}
+            onChangeTab={tab => chooseDrawer(activeWork.id, tab, true)}
             work={activeWork}
             items={boardItems}
             agents={workMemberAgents}
             allAgents={agents}
             healthMap={healthMap}
             runs={runs}
+            runsTotal={runsTotal}
+            runsHasMore={runsHasMore}
+            loadingMoreRuns={loadingMoreRuns}
+            onLoadMoreRuns={handleLoadMoreRuns}
             snapshots={workSnapshots}
             reviews={feed?.reviews ?? []}
             blindGroups={blindFeed?.work === activeWork.id ? blindFeed.groups : []}
+            roomMessages={messages}
             mergeMessages={mainMergeMessages}
             works={works}
             drafting={drafting}
@@ -2575,12 +3076,29 @@ export function App() {
             onDelete={handleDeleteBoard}
             onReview={handleReviewProposal}
             onReconsider={handleReconsiderBoard}
+            planActions={{
+              room:activeRoom,quotas:quotaMap,health:healthMap,catalogs:modelCatalogs,recovery:()=>recover(activeWork.id),
+              locate:planJump?.work===activeWork.id?planJump:undefined,located:()=>focusPlan(undefined),
+              proposal:planRequest?.work===activeWork.id ? planRequest.id : undefined,
+              consumed:()=>showProposal(undefined),
+              diff:id=>{setTargetSnapshot(id);setSnapshotsOpen(true);},
+              fork:(room,id)=>void forkFrom(id,room),
+              retry:(room,text)=>{
+                const key=activeWork.id+":"+room;
+                setActiveRoom(room);
+                setDraftRestore({seq:++draftRestoreSeqRef.current,workId:activeWork.id,room,
+                  text:[draftsByRoomRef.current[key],text].filter(Boolean).join("\n\n"),
+                  images:draftImagesByRoomRef.current[key],docs:draftDocsByRoomRef.current[key]});
+              },
+            }}
             onJumpEvidence={(room, msgId) => {
               setActiveRoom(room);
               setLocate({ work: activeWork.id, id: "message-" + msgId });
             }}
             onJumpWorkMessage={(workId, room, msgId) => {
-              setActiveWorkId(workId);
+              const target = works.find(w => w.id === workId);
+              if (target) selectWork(target);
+              else setActiveWorkId(workId);
               setActiveRoom(room);
               setLocate({ work: workId, id: "message-" + msgId });
             }}
@@ -2610,8 +3128,7 @@ export function App() {
             }}
             onOpenReview={locateReview}
             onClose={() => {
-              boardManualOverrideRef.current = true;
-              setBoardOpen(false);
+              chooseDrawer(activeWork.id, drawerTab, false);
             }}
           />
         </>
@@ -2623,6 +3140,9 @@ export function App() {
           onOpenGlobal={() => setSettingsView({open:true,tab:"general",agentId:null})}
           onCheckEnvironment={() => setCheckEnvironment(true)}
           initialTab={settingsView.tab}
+          usageIntent={settingsView.usageIntent}
+          roomContext={activeWork && <RoomContextUsage run={latestRoomRun} reset={compactedAfterLatestRun}
+            label={latestRoomRun ? (agents.find(agent=>agent.agent_id===latestRoomRun.agent_id)?.label ?? latestRoomRun.agent_id) : undefined}/>}
           initialAgentId={settingsView.agentId}
           agents={agents}
           modelCatalogs={modelCatalogs}
@@ -2632,6 +3152,7 @@ export function App() {
           globalSettings={globalSettings}
           dataDir={dataDir}
           usageSummary={usageSummary}
+          quotaMap={quotaMap}
           activeWorkId={activeWorkId}
           onClose={() => setSettingsView((prev) => ({ ...prev, open: false }))}
           savingSettings={savingSettings}
@@ -2648,7 +3169,7 @@ export function App() {
             await api.launchLogin(id, mode);
           }}
           onRefreshHealth={loadHealth}
-          onRefreshUsage={() => loadUsage(activeWorkId)}
+          onRefreshUsage={async()=>{await Promise.all([loadUsage(activeWorkId),loadQuotas(true)]);}}
           onSlashCatalogChanged={() => { void loadSlashCatalog(); }}
           onOpenGuide={() => setGuideOpen(true)}
         />
@@ -2658,7 +3179,13 @@ export function App() {
         agents={workMemberAgents} author={reviewMessage.sender_id} onClose={()=>setReviewMessage(null)}
         onSaved={r=>{reviewSaved(r);setReviewMessage(null);setSelectedReview(r);}}/>}
       {activeWork && selectedReview?.work_id===activeWork.id && <ReviewDialog title={t.reviewScope} onClose={()=>setSelectedReview(null)}>
-        <ReviewCard expanded review={feed?.reviews.find(r=>r.id===selectedReview.id) ?? selectedReview} agents={agents}
+        {activeWork.members.includes(selectedReview.reviewer_agent_id) && selectedReview.review_run_id &&
+          <button type="button" className="review-button" onClick={()=>{
+            setLocate(null);
+            setActiveRoom(selectedReview.reviewer_agent_id);
+            setSelectedReview(null);
+          }}>{t.openReviewerRoom}</button>}
+        <ReviewCard expanded openDiff={id=>{setSelectedReview(null);setTargetSnapshot(id);setSnapshotsOpen(true);}} review={feed?.reviews.find(r=>r.id===selectedReview.id) ?? selectedReview} agents={agents}
           head={feed?.current_head ?? null} bound={activeWork.root_path ?? false} onSaved={r=>{reviewSaved(r);setSelectedReview(r);}}/>
       </ReviewDialog>}
       {activeWork && snapshotsOpen && (
@@ -2717,6 +3244,27 @@ export function App() {
         </div>
       )}
 
+      {activeWork&&recoveryWork===activeWork.id&&<RecoveryChecks key={activeWork.id} work={activeWork} agents={agents}
+        refresh={()=>void refreshInbox()} close={()=>recover(undefined)}
+        jump={(room,id)=>{recover(undefined);setActiveRoom(room);setLocate({work:activeWork.id,id:"message-"+id});}}
+        diff={id=>{recover(undefined);setTargetSnapshot(id);setSnapshotsOpen(true);}}/>}
+      {brief && <DailyBrief agents={agents} archived={brief} active={activeWorkId} close={()=>setBrief(undefined)}
+        show={(id,destination)=>{
+          const target=works.find(w=>w.id===id);
+          if(!target){void loadWorks();return;}
+          setBrief(undefined);
+          if(id!==activeWorkId)selectWork(target);
+          if(typeof destination==="object"&&"step" in destination){
+            chooseDrawer(id,"tree",true);
+            focusPlan({work:id,...destination});
+          }else if(typeof destination==="object"){
+            setActiveRoom(destination.room);
+            setLocate({work:id,id:"message-"+destination.message});
+          }else if(destination==="inbox"){
+            setInboxWork(id);setInboxOpen(true);void refreshInbox();
+          }else if(destination==="recovery")recover(id);
+          else chooseDrawer(id,destination,true);
+        }}/>}
       {inboxOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
@@ -2730,15 +3278,20 @@ export function App() {
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
               <div>
                 <div className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                  {globalSettings.uiLanguage === "en" ? "Global Inbox" : "全局待处理收件箱"}
+                  {inboxWork?(globalSettings.uiLanguage==="en"?"Work inbox":"当前工作待处理"):
+                    globalSettings.uiLanguage === "en" ? "Global Inbox" : "全局待处理收件箱"}
                 </div>
                 <div className="text-[11.5px] text-[var(--text-muted)]">
-                  {globalSettings.uiLanguage === "en"
-                    ? "Running tasks, failures, pending decisions & blackboard proposals across all works"
-                    : "汇总所有工作的运行中任务、报错阻塞、待拍板选项与待审批黑板提案"}
+                  {inboxWork?(works.find(w=>w.id===inboxWork)?.title??"—"):globalSettings.uiLanguage === "en"
+                    ? "Completed or stopped runs, errors, decisions and requests for approval"
+                    : "只提醒已完成、已停止、报错或需要你决定的事项"}
                 </div>
               </div>
               <div className="flex items-center gap-1.5">
+                {activeWorkId && <button type="button" className="cursor-pointer whitespace-nowrap text-[12px] text-[var(--accent-primary)]"
+                  onClick={()=>setInboxWork(inboxWork?null:activeWorkId)}>
+                  {inboxWork?(globalSettings.uiLanguage==="en"?"All works":"全部工作"):(globalSettings.uiLanguage==="en"?"This work":"当前工作")}
+                </button>}
                 {dismissableInboxIds.length > 0 && (
                   <button
                     type="button"
@@ -2760,20 +3313,27 @@ export function App() {
               </div>
             </div>
             <div className="flex-1 overflow-y-auto p-3">
-              {visibleInboxItems.length === 0 ? (
+              {inboxRows.length === 0 ? (
                 <div className="py-10 text-center text-[13px] text-[var(--text-muted)]">
                   {globalSettings.uiLanguage === "en" ? "All clear! No pending items." : "当前全部清爽，没有待处理或阻塞项。"}
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {visibleInboxItems.map((item) => {
+                  {inboxRows.map((item) => {
                     const badgeCls =
                       item.kind === "failed"
                         ? "bg-[var(--status-err-bg)] text-[var(--status-err)]"
-                        : item.kind === "running"
-                          ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                        : item.kind === "completed"
+                          ? "bg-[var(--status-ok-bg)] text-[var(--status-ok)]"
                           : "bg-[var(--status-warn-bg)] text-[var(--status-warn)]";
-                    const canDismiss = item.kind !== "running";
+                    const canDismiss = item.kind!=="recovery" && item.kind!=="plan";
+                    const english=globalSettings.uiLanguage==="en";
+                    const change=item.plan_change;
+                    const member=agents.find(a=>a.agent_id===item.agent_id)?.label??item.agent_id;
+                    const changeText=change && english
+                      ? (change.operation==="batch_complete"?"Batch AI completion":change.operation==="add"?"Add step":(change.operation==="complete"?"AI completion · Step ":"Edit step ")+change.step)+" · r"+change.revision
+                      : english && item.kind==="completed" ? "New reply available"
+                      : english && item.kind==="stopped" ? "Run stopped. View progress" : item.detail;
                     return (
                       <div
                         key={item.id}
@@ -2782,16 +3342,22 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => {
-                            if (item.kind === "failed") dismissInboxIds([item.id]);
+                            if (isRunResult(item)) dismissInboxIds([item.id]);
                             setInboxOpen(false);
                             const target = works.find((w) => w.id === item.work_id);
                             if (target) selectWork(target);
                             else setActiveWorkId(item.work_id);
+                            if(item.kind==="recovery"){recover(item.work_id);return;}
                             setActiveRoom(item.room);
                             if (item.kind === "proposal") {
-                              boardManualOverrideRef.current = true;
-                              setBoardOpen(true);
-                              setDrawerTab("board");
+                              chooseDrawer(item.work_id, "board", true);
+                              if(item.board_id)setLocate({work:item.work_id,id:"board-item-"+item.board_id});
+                            } else if((item.kind==="decision" || isRunResult(item)) && item.message_id){
+                              setLocate({work:item.work_id,id:"message-"+item.message_id});
+                            } else if(item.kind==="plan" && item.message_id) {
+                              focusPlan(undefined);
+                              chooseDrawer(item.work_id,"tree",true);
+                              showProposal({work:item.work_id,id:item.message_id});
                             }
                           }}
                           className="flex min-w-0 flex-1 cursor-pointer flex-col gap-1 px-3 py-2.5 text-left"
@@ -2801,12 +3367,14 @@ export function App() {
                               {item.work_title}
                             </span>
                             <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${badgeCls}`}>
-                              {item.title}
+                              {item.kind==="recovery"&&english?"Restart check":item.kind==="plan"&&english?"Plan suggestion":english && item.kind==="completed"?"Completed":english && item.kind==="stopped"?"Stopped":item.title}
                             </span>
                           </div>
                           {item.detail && (
                             <div className="line-clamp-2 text-[12px] text-[var(--text-secondary)]">
-                              {item.detail}
+                              {item.kind==="recovery"&&english?"Check interrupted runs before retrying.":
+                                item.kind==="plan"?member+" · "+changeText:item.detail}
+                              {item.display_no && <span> · {item.room==="main"?(english?"Table":"圆桌"):(english?"Private":"单间")} #{item.display_no}</span>}
                             </div>
                           )}
                         </button>

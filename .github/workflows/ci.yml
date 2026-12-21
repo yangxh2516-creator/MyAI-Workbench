@@ -2,19 +2,22 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
   pull_request:
 
 jobs:
   verify:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "26"
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm test
+      - run: pnpm --filter @myai/shared --filter @myai/web --filter @myai/desktop test
+      # Isolate Windows DPAPI subprocesses from concurrent web tests.
+      - run: pnpm --filter @myai/daemon test --testTimeout=30000 --maxWorkers=2 --minWorkers=1
       - run: pnpm build

@@ -21,6 +21,7 @@ export type AgentId = AgentInfo["agent_id"];
 export type AgentPersona = ApiResponse<"getPersona">;
 export type AgentMemory = ApiResponse<"listMemories">[number];
 export type CreateAgentPayload = ApiRequest<"createAgent">;
+export type UpdateAgentPayload = Omit<ApiRequest<"updateAgent">, "agent_id">;
 export type ModelOption = ApiResponse<"listModels">[number];
 export type UsageSummary = ApiResponse<"usageSummary">;
 export type UsageRow = UsageSummary["global"][number];
@@ -91,7 +92,31 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 const reviewUrl=(work:string,id?:string)=>"/api/works/"+encodeURIComponent(work)+"/reviews"+(id ? "/"+encodeURIComponent(id):"");
+const notesPath=(work:string,room:RoomId)=>"/api/works/"+encodeURIComponent(work)+"/rooms/"+encodeURIComponent(room)+"/notes";
+
 export const api = {
+  planAttempt:(work:string,id:string)=>request<ApiResponse<"planAttempt">>(
+    "/api/works/"+encodeURIComponent(work)+"/task-plan/attempts/"+encodeURIComponent(id)),
+  phoneStatus:()=>request<ApiResponse<"phoneStatus">>("/api/phone"),
+  phoneInvite:(input:ApiRequest<"phoneInvite">)=>request<ApiResponse<"phoneInvite">>(
+    "/api/phone/invite",{method:"POST",body:JSON.stringify(input)}),
+  phoneManage:(input:ApiRequest<"phoneManage">)=>request<ApiResponse<"phoneManage">>(
+    "/api/phone/manage",{method:"POST",body:JSON.stringify(input)}),
+  phoneStop:()=>request<ApiResponse<"phoneStop">>("/api/phone/stop",{method:"POST",body:"{}"}),
+  planDrafts:(work:string)=>request<ApiResponse<"planDrafts">>("/api/works/"+encodeURIComponent(work)+"/task-plan/drafts"),
+  resolvePlanProposal:({work_id,...input}:ApiRequest<"resolvePlanProposal">)=>request<ApiResponse<"resolvePlanProposal">>(
+    "/api/works/"+encodeURIComponent(work_id)+"/task-plan/proposals/resolve",{method:"POST",body:JSON.stringify(input)}),
+  taskPlan:(work:string)=>request<ApiResponse<"taskPlan">>("/api/works/"+encodeURIComponent(work)+"/task-plan"),
+  setChatChecks:({work_id,...input}:ApiRequest<"setChatChecks">)=>request<ApiResponse<"setChatChecks">>(
+    "/api/works/"+encodeURIComponent(work_id)+"/task-plan/chat-checks",{method:"POST",body:JSON.stringify(input)}),
+  startPlanExecution:({work_id,...input}:ApiRequest<"startPlanExecution">)=>request<ApiResponse<"startPlanExecution">>(
+    "/api/works/"+encodeURIComponent(work_id)+"/task-plan/execute",{method:"POST",body:JSON.stringify(input)}),
+  stopPlanExecution:({work_id,...input}:ApiRequest<"stopPlanExecution">)=>request<ApiResponse<"stopPlanExecution">>(
+    "/api/works/"+encodeURIComponent(work_id)+"/task-plan/stop",{method:"POST",body:JSON.stringify(input)}),
+  controlPlanExecution:({work_id,...input}:ApiRequest<"controlPlanExecution">)=>request<ApiResponse<"controlPlanExecution">>(
+    "/api/works/"+encodeURIComponent(work_id)+"/task-plan/control",{method:"POST",body:JSON.stringify(input)}),
+  updateTaskPlan:({work_id,...input}:ApiRequest<"updateTaskPlan">)=>request<ApiResponse<"updateTaskPlan">>(
+    "/api/works/"+encodeURIComponent(work_id)+"/task-plan",{method:"POST",body:JSON.stringify(input)}),
   listReviews:(work:string)=>request<ApiResponse<"listReviews">>(reviewUrl(work)),
   createReview:({work_id,...input}:ApiRequest<"createReview">)=>request<ApiResponse<"createReview">>(reviewUrl(work_id),{method:"POST",body:JSON.stringify(input)}),
   retryReview:(work:string,id:string)=>request<ApiResponse<"retryReview">>(reviewUrl(work,id)+"/retry",{method:"POST"}),
@@ -118,6 +143,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path }),
     }),
+  listRecovery:(work:string)=>request<ApiResponse<"listRecovery">>("/api/works/"+encodeURIComponent(work)+"/recovery"),
+  checkRecovery:({work_id,run_id,...input}:import("@myai/shared/contracts").ApiRequest<"checkRecovery">)=>
+    request<ApiResponse<"checkRecovery">>("/api/works/"+encodeURIComponent(work_id)+"/recovery/"+encodeURIComponent(run_id),
+      {method:"PUT",body:JSON.stringify(input)}),
+  dailyBrief:(date?:string)=>request<ApiResponse<"dailyBrief">>("/api/daily-brief"+(date?"?date="+encodeURIComponent(date):"")),
   listInbox: () => request<ApiResponse<"listInbox">>("/api/inbox"),
   agentQuotas: (opts?: { force?: boolean; agent_id?: AgentId }) => {
     const q = new URLSearchParams();
@@ -173,20 +203,7 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
-  updateAgent: (
-    agentId: AgentId,
-    body: {
-      enabled?: boolean;
-      label?: string;
-      trustFingerprint?: string | null;
-      allowWorkspaceFiles?: boolean;
-      allowClientPlugins?: boolean;
-      allowAutoParticipate?: boolean;
-      defaultModel?: string | null;
-      defaultEffort?: "low" | "medium" | "high" | "xhigh" | "max" | null;
-      models?: ModelOption[];
-    },
-  ) =>
+  updateAgent: (agentId: AgentId, body: UpdateAgentPayload) =>
     request<AgentInfo>(`/api/config/agents/${encodeURIComponent(agentId)}`, {
       method: "PUT",
       body: JSON.stringify(body),
@@ -215,6 +232,8 @@ export const api = {
     }),
   diagnoseAgent: (agentId: AgentId) =>
     request<AgentDiagnostic>(`/api/config/agents/${encodeURIComponent(agentId)}/diagnose`),
+  usageHistory: (days:7|14|30,workId?:string|null,publicOnly=false) =>
+    request<ApiResponse<"usageHistory">>("/api/usage/history?days="+days+(publicOnly?"&scope=roundtable":"")+(workId?"&work_id="+encodeURIComponent(workId):"")),
   usageSummary: (workId?: string | null) =>
     request<UsageSummary>(
       workId ? `/api/usage/summary?work_id=${encodeURIComponent(workId)}` : "/api/usage/summary",
@@ -236,6 +255,9 @@ export const api = {
     request<ApiResponse<"readFilePreview">>(
       `/api/works/${encodeURIComponent(workId)}/file-content?path=${encodeURIComponent(filePath)}`,
     ),
+  draftResult: (workId:string,runId:string) =>
+    request<{status:string;error:string|null;content:string|null}>(
+      `/api/works/${encodeURIComponent(workId)}/runs/${encodeURIComponent(runId)}/draft`),
   listMessages: (workId: string, room: RoomId, sinceMsgId = 0) =>
     request<Message[]>(
       `/api/works/${encodeURIComponent(workId)}/messages?room=${encodeURIComponent(room)}&since_msg_id=${sinceMsgId}`,
@@ -254,20 +276,43 @@ export const api = {
     request<ApiResponse<"getAttachment">>(
       `/api/works/${encodeURIComponent(workId)}/attachments/${encodeURIComponent(attachmentId)}`,
     ),
+  sideQuestion: ({work_id,...body}: ApiRequest<"sideQuestion">, signal:AbortSignal) =>
+    request<ApiResponse<"sideQuestion">>(`/api/works/${encodeURIComponent(work_id)}/side-question`, {
+      method:"POST", body:JSON.stringify(body), signal,
+    }),
+  steerRun: ({ work_id, run_id, ...body }: ApiRequest<"steerRun">) =>
+    request<ApiResponse<"steerRun">>(`/api/works/${encodeURIComponent(work_id)}/runs/${encodeURIComponent(run_id)}/steer`, {
+      method: "POST", body: JSON.stringify(body),
+    }),
   sendMessage: (workId: string, body: SendMessagePayload) =>
     request<ApiResponse<"sendMessage">>(`/api/works/${encodeURIComponent(workId)}/messages`, {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  retractMessage: (workId: string, room: RoomId, messageId: number) =>
+  retractMessage: (workId: string, room: RoomId, messageId: number, confirmation?: string) =>
     request<ApiResponse<"retractMessage">>(`/api/works/${encodeURIComponent(workId)}/messages/${messageId}/retract`, {
       method: "POST",
-      body: JSON.stringify({ room }),
+      body: JSON.stringify({ room, confirmation }),
     }),
-  compactRoom: (workId: string, room: RoomId, summary?: string) =>
+  previewCompactRoom: (workId: string, room: RoomId) =>
+    request<ApiResponse<"previewCompactRoom">>(`/api/works/${encodeURIComponent(workId)}/compact/preview`, {
+      method: "POST", body: JSON.stringify({ room }),
+    }),
+  estimateHandoff: ({work_id,...body}: ApiRequest<"estimateHandoff">, signal:AbortSignal) =>
+    request<ApiResponse<"estimateHandoff">>(`/api/works/${encodeURIComponent(work_id)}/compact/estimate`,
+      {method:"POST",body:JSON.stringify(body),signal}),
+  inspectHandoff: ({work_id,...body}: ApiRequest<"inspectHandoff">, signal:AbortSignal) =>
+    request<ApiResponse<"inspectHandoff">>(`/api/works/${encodeURIComponent(work_id)}/compact/material`,
+      {method:"POST",body:JSON.stringify(body),signal}),
+  generateHandoff: ({work_id,...body}: ApiRequest<"generateHandoff">, signal:AbortSignal) =>
+    request<ApiResponse<"generateHandoff">>(`/api/works/${encodeURIComponent(work_id)}/compact/draft`,
+      {method:"POST",body:JSON.stringify(body),signal}),
+  handoffProgress: (workId:string, digest:string, signal:AbortSignal) =>
+    request<ApiResponse<"handoffProgress">>(`/api/works/${encodeURIComponent(workId)}/compact/progress?digest=${digest}`,{signal}),
+  compactRoom: (workId: string, room: RoomId, summary?: string, revision?: string, smart?: ApiRequest<"compactRoom">["smart"]) =>
     request<ApiResponse<"compactRoom">>(`/api/works/${encodeURIComponent(workId)}/compact`, {
       method: "POST",
-      body: JSON.stringify(summary ? { room, summary } : { room }),
+      body: JSON.stringify({ room, summary, revision, smart }),
     }),
   setHumanQueue: (workId: string, clientId: string, pending: boolean) =>
     request<ApiResponse<"setHumanQueue">>(`/api/works/${encodeURIComponent(workId)}/human-queue`, {
@@ -279,16 +324,35 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
+  decisionReminder:(workId:string,id:number,hidden:boolean)=>
+    request<Message>("/api/works/"+encodeURIComponent(workId)+"/messages/"+id+"/reminder",{
+      method:"POST",body:JSON.stringify({hidden}),
+    }),
+  respondCard:(workId:string,id:number,answer?:string)=>
+    request<Message>("/api/works/"+encodeURIComponent(workId)+"/messages/"+id+"/respond",{
+      method:"POST",body:JSON.stringify({answer}),
+    }),
   choose: (workId: string, messageId: number, choiceId: string) =>
     request<ApiResponse<"choose">>(`/api/works/${encodeURIComponent(workId)}/messages/${messageId}/choose`, {
       method: "POST",
       body: JSON.stringify({ choice_id: choiceId }),
     }),
-  quote: (workId: string, sourceMsgIds: number[], targets: AgentId[]) =>
+  quote: (workId: string, sourceMsgIds: number[], targets: AgentId[], excerpt?: string) =>
     request<ApiResponse<"quote">>(`/api/works/${encodeURIComponent(workId)}/quote`, {
       method: "POST",
-      body: JSON.stringify({ source_msg_ids: sourceMsgIds, targets }),
+      body: JSON.stringify({
+        source_msg_ids: sourceMsgIds,
+        targets,
+        ...(excerpt !== undefined ? { excerpt } : {}),
+      }),
     }),
+  projectNotes:(work:string,room:RoomId)=>request<ApiResponse<"projectNotes">>(notesPath(work,room)),
+  saveProjectNote:({work_id,room,note_id,...fields}:ApiRequest<"saveProjectNote">)=>
+    request<ApiResponse<"saveProjectNote">>(notesPath(work_id,room)+"/"+encodeURIComponent(note_id),
+      {method:"PUT",body:JSON.stringify(fields)}),
+  removeProjectNote:({work_id,room,note_id,revision}:ApiRequest<"removeProjectNote">)=>
+    request<null>(notesPath(work_id,room)+"/"+encodeURIComponent(note_id),
+      {method:"DELETE",body:JSON.stringify({revision})}),
   listBoard: (workId: string) =>
     request<BlackboardItem[]>(`/api/works/${encodeURIComponent(workId)}/board`),
   createBoardItem: (workId: string, column_kind: BlackboardItem["column_kind"], content: string) =>
@@ -326,13 +390,25 @@ export const api = {
     }),
   listBlindGroups: (workId: string) =>
     request<ApiResponse<"listBlindGroups">>(`/api/works/${encodeURIComponent(workId)}/blind`),
-  publishBlind: (workId: string, groupId: string) =>
-    request<null>(`/api/works/${encodeURIComponent(workId)}/blind/${encodeURIComponent(groupId)}/publish`, { method: "POST" }),
+  editProof:(workId:string,groupId:string,index:number,override?:string)=>
+    request<null>(`/api/works/${encodeURIComponent(workId)}/blind/${encodeURIComponent(groupId)}/proof`,
+      {method:"POST",body:JSON.stringify(override===undefined?{index,withdraw:true}:{index,override})}),
+  publishBlind: (workId: string, groupId: string,cross=false) =>
+    request<null>(`/api/works/${encodeURIComponent(workId)}/blind/${encodeURIComponent(groupId)}/publish`, { method: "POST",...(cross && {body:JSON.stringify({cross_check:true})}) }),
   retryBlind: (workId: string, runId: string, published: boolean) =>
     request<Run>(`/api/works/${encodeURIComponent(workId)}/runs/${encodeURIComponent(runId)}/retry-blind`,
       { method: "POST", body: JSON.stringify({ after_publication: published }) }),
-  listRuns: (workId: string) =>
-    request<Run[]>(`/api/works/${encodeURIComponent(workId)}/runs`),
+  listRuns: (workId: string, options?: { limit?: number; offset?: number }) => {
+    const params = new URLSearchParams();
+    if (options?.limit !== undefined) params.set("limit", String(options.limit));
+    if (options?.offset !== undefined) params.set("offset", String(options.offset));
+    const qs = params.toString();
+    return request<ApiResponse<"listRuns">>(
+      `/api/works/${encodeURIComponent(workId)}/runs${qs ? "?" + qs : ""}`,
+    );
+  },
+  runInputs: (workId: string, runId: string) =>
+    request<ApiResponse<"runInputs">>(`/api/works/${encodeURIComponent(workId)}/runs/${encodeURIComponent(runId)}/inputs`),
   stopRun: (workId: string, runId: string) =>
     request<Run>(`/api/works/${encodeURIComponent(workId)}/runs/${encodeURIComponent(runId)}/stop`, {
       method: "POST",

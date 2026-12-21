@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { parsePinnedGeminiEffort } from "@myai/shared/contracts";
+import { parsePinnedGeminiEffort, type RunUsage } from "@myai/shared/contracts";
 import { usageEvents } from "./usage.ts";
 import type { ProviderCapabilities } from "@myai/shared/capabilities";
 import { LocalDriver, childEnv, localCommand, object, array, problem, type Decoder } from "./spawn.ts";
@@ -85,13 +85,13 @@ class WarmAgyWorker {
     if (this.lineQueue.length > 0) return Promise.resolve(this.lineQueue.shift()!);
     if (this.dead) return Promise.resolve(null);
     return new Promise<string | null>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = timeoutMs > 0 ? setTimeout(() => {
         if (this.waiter === onLine) this.waiter = null;
         reject(new Error("AI 响应超时"));
-      }, timeoutMs);
-      timer.unref?.();
+      }, timeoutMs) : undefined;
+      timer?.unref?.();
       const onLine = (line: string | null) => {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         resolve(line);
       };
       this.waiter = onLine;
@@ -130,6 +130,9 @@ class WarmAgyWorker {
 export class GeminiDriver extends LocalDriver {
   readonly capabilities: ProviderCapabilities = { allowAutoParticipate: false, canAccessLocalFiles: true, authKind: "local_cli", canSelectModelPerTurn: true, supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     canResumeSession: true, supportsPerTurnSystemPrompt: false, canEnforceReadOnly: false, canStopMidTurn: true, reportsUsageLimitResetAt: false };
+  // Antigravity CLI (`agy`) truncates the tail of oversized single-turn user prompts (~185 KB UTF-8),
+  // which would silently drop the newest triggering message. Keep total prompts well below that cliff.
+  readonly maxPromptBytes = 110 * 1024;
   private readonly warmPool = new Map<string, WarmAgyWorker>();
   private readonly allWorkers = new Set<WarmAgyWorker>();
 
@@ -170,6 +173,10 @@ export class GeminiDriver extends LocalDriver {
   }
 
   override async *runTurn(turn: TurnInput): AsyncGenerator<DriverEvent> {
+    try { yield* this.runTurnInner(turn); }
+    finally { this.pendingStops.delete(turn.runId); }
+  }
+  private async *runTurnInner(turn: TurnInput): AsyncGenerator<DriverEvent> {
     if (!turn.warmProcess) {
       yield* super.runTurn(turn);
       return;
@@ -233,9 +240,13 @@ export class GeminiDriver extends LocalDriver {
     this.active.set(turn.runId, activeEntry);
 
     try {
+      // A stop that arrived before the entry existed; finally discards the worker.
+      if (this.takePendingStop(turn.runId)) return;
       worker.child.stdin.write(call.stdin);
       if (worker.initialized) {
         yield { kind: "turn_started" };
+        // A reused worker does not repeat init. Keep the confirmed identity on each run.
+        if (confirmedSessionRef) yield { kind:"session_ref", ref:confirmedSessionRef };
       }
       while (!parser.terminal) {
         const line = await worker.nextLine(this.idleTimeoutMs);
@@ -315,6 +326,9 @@ export class GeminiDriver extends LocalDriver {
   decoder(turn: TurnInput): Decoder {
     let previousStep: unknown;
     let lastStepContextTokens: number | undefined;
+    // result.usage is conversation-wide. A step can be streamed more than once.
+    const steps=new Map<number,RunUsage>();
+    let incomplete=false;
     const ensureSessionConfirmed = (ready: boolean) => {
       if (ready) return;
       throw new SessionUnconfirmedError(
@@ -338,6 +352,14 @@ export class GeminiDriver extends LocalDriver {
         ensureSessionConfirmed(this.ready);
         const step = object(f.step_update);
         const stepUsage = object(step.usage);
+        if(step.state==="DONE" && (step.step_type==="agent_response" || step.usage)){
+          const reading=usageEvents(stepUsage)[0];
+          const index=step.step_index;
+          if(typeof index==="number" && Number.isSafeInteger(index) && index>=0 && reading?.kind==="usage" &&
+              reading.usage.input_tokens!==undefined && reading.usage.output_tokens!==undefined){
+            steps.set(index,reading.usage);
+          } else incomplete=true;
+        }
         if (typeof stepUsage.input_tokens === "number" && Number.isSafeInteger(stepUsage.input_tokens) && stepUsage.input_tokens >= 0) {
           const cached = typeof stepUsage.cache_read_tokens === "number" && Number.isSafeInteger(stepUsage.cache_read_tokens) && stepUsage.cache_read_tokens >= 0
             ? stepUsage.cache_read_tokens : 0;
@@ -368,7 +390,25 @@ export class GeminiDriver extends LocalDriver {
         if (result.status === "SUCCESS" || (turn.accessMode === "write" && !this.ready)) {
           ensureSessionConfirmed(this.ready);
         }
-        events.push(...usageEvents(result.usage, undefined, lastStepContextTokens ? { context_tokens: lastStepContextTokens } : undefined));
+        const totals=usageEvents(result.usage)[0];
+        const total=totals?.kind==="usage"?totals.usage:undefined;
+        const usage:RunUsage={};
+        if(lastStepContextTokens)usage.context_tokens=lastStepContextTokens;
+        if(total?.cost_usd!==undefined)usage.cost_usd=total.cost_usd;
+        if(!turn.sessionRef && total && (!steps.size || (total.input_tokens!==undefined && total.output_tokens!==undefined))){
+          Object.assign(usage,total,{usage_scope:"turn"});
+        }else if(steps.size && !incomplete){
+          for(const key of ["input_tokens","cached_input_tokens","output_tokens","reasoning_tokens"] as const){
+            const values=[...steps.values()].map(s=>s[key]);
+            if(values.every(n=>n!==undefined)){
+              const sum=values.reduce((a,b)=>a+b,0);
+              if(Number.isSafeInteger(sum))usage[key]=sum;
+            }
+          }
+          usage.usage_scope="turn";
+        }
+        // A resumed result without complete steps needs the previous persisted reading.
+        if(total || Object.keys(usage).length)events.push({kind:"usage",usage,...(total?{agyTotal:total}:{})});
         this.terminal = true;
         const denials = array(result.denied_actions);
         for (const denial of denials) events.push({ kind: "permission_denied", text: JSON.stringify(denial) });

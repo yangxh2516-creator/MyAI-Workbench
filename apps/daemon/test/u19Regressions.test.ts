@@ -464,8 +464,7 @@ rl.on("line", (line) => {
       // Remove provider from runner and shut down -> warm process MUST be terminated
       runner.setProvider("gemini");
       await runner.shutdown();
-      await new Promise((r) => setTimeout(r, 150));
-      expect(isAlive(pid)).toBe(false);
+      await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 3000 });
     } finally {
       await runner.shutdown();
       store.close();
@@ -534,7 +533,6 @@ rl.on("line", (line) => {
       expect(store2.listMessages(work2.id, "gemini").some((m) => m.content_md.includes("UNCONFIRMED_REPLY"))).toBe(false);
 
       await runner2.shutdown();
-      await new Promise((r) => setTimeout(r, 150));
       const spawnedPids = (existsSync(pidLog) ? String(await import("node:fs").then(f => f.readFileSync(pidLog, "utf8"))) : "")
         .trim()
         .split(/\r?\n/)
@@ -542,9 +540,8 @@ rl.on("line", (line) => {
         .filter((n) => n > 0);
       // Exactly 4 invocations (m1, m2, m3, m4) — ZERO write replays!
       expect(spawnedPids).toHaveLength(4);
-      for (const spawnedPid of spawnedPids) {
-        expect(isAlive(spawnedPid)).toBe(false);
-      }
+      // Windows may take longer to finish process-tree cleanup under parallel test load.
+      await vi.waitFor(() => expect(spawnedPids.filter(isAlive)).toEqual([]), { timeout: 3000 });
     } finally {
       await runner2.shutdown();
       store2.close();

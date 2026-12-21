@@ -1,3 +1,4 @@
+import { codexEnv, codexLogin } from "./codex-home.ts";
 import { spawn } from "node:child_process";
 import { z } from "zod";
 import type { ApiResponse } from "@myai/shared/contracts";
@@ -147,7 +148,7 @@ async function fetchCodexRateLimits(command: NonNullable<AgentConfig["command"]>
     const child = spawn(call.file, call.args, {
       shell: false,
       windowsHide: true,
-      env: childEnv(stripEnv),
+      env: codexEnv(childEnv(stripEnv)),
       stdio: ["pipe", "pipe", "ignore"],
     });
     const finish = (items: QuotaItem[]) => {
@@ -323,12 +324,12 @@ export async function diagnoseAgent(
     });
     const cred = settings.credential(id);
     activeSecret = cred.key;
-    const optional = keyOptional(agent);
+    const optional = cred.storage !== "locked" && keyOptional(agent);
     if (cred.key) {
       const envName = "apiKeyEnv" in agent ? agent.apiKeyEnv : undefined;
       accountSummary = cred.source === "env"
         ? `环境变量 ${envName ?? "API_KEY"}（${maskHint(cred.key)}）`
-        : `本地加密密钥（${maskHint(cred.key)}）`;
+        : `${cred.storage === "dpapi" ? "Windows 账户保护的密钥" : "本地明文密钥"}（${maskHint(cred.key)}）`;
       switchHint = "如需更换账号或密钥，直接在下方粘贴新的 API Key 并保存即可。";
       checks.push({
         id: "auth",
@@ -336,6 +337,12 @@ export async function diagnoseAgent(
         status: "ok",
         detail: `已检测到 ${accountSummary}。`,
         fix_action: null,
+      });
+    } else if (cred.storage === "locked") {
+      accountSummary = "无法解锁密钥";
+      checks.push({
+        id:"auth", label:"API 密钥", status:"error", fix_action:"set_key",
+        detail:"请使用原 Windows 账户重启，或重新输入并保存密钥。",
       });
     } else if (optional) {
       accountSummary = "本机服务（免密钥）";
@@ -495,25 +502,51 @@ export async function diagnoseAgent(
       canSwitchInTerminal = true;
       switchHint = "点击「切换账号」将打开终端执行 codex logout 并重新登录新账号。";
       try {
-        const call = localCommand(agent.command, ["login", "status"]);
         const [res, codexQuotas] = await Promise.all([
-          exec(call.file, call.args, { timeout: 8000, windowsHide: true, env: childEnv(stripEnv) }),
+          codexLogin(agent.command, codexEnv(childEnv(stripEnv))),
           fetchCodexRateLimits(agent.command, stripEnv),
         ]);
         quotas.push(...codexQuotas);
         if (!codexQuotas.length) {
           quotaNote = "点击打开原生终端输入 /status 查 5h/周限额";
         }
-        const line = sanitizeDiagnosticText((res.stdout || res.stderr || "").split(/\r?\n/).find((l) => l.trim()) ?? "");
-        const loggedOut = /not logged in|logged out|unauthenticated/i.test(line);
-        accountSummary = line || "Codex CLI 已就绪";
+        const loggedOut = res.status === "logged_out";
+        const codexDual = settings.codexAuth(id);
+        const codexApiCred = settings.codexApiCredential(id);
+        if (codexApiCred.key) activeSecret = codexApiCred.key;
+        if (loggedOut && !codexApiCred.key) quotaNote = "请先在 MyAI 中登录 Codex";
+        accountSummary = sanitizeDiagnosticText(res.line);
         checks.push({
           id: "auth",
-          label: "账号登录状态",
-          status: loggedOut ? "error" : "ok",
-          detail: loggedOut ? `尚未登录 Codex（${line}），请点击「一键打开登录终端」。` : `当前登录：${accountSummary}`,
+          label: "会员账号登录状态",
+          status: loggedOut ? (codexApiCred.key && codexDual.mode !== "subscription" ? "warn" : "error") : "ok",
+          detail: loggedOut
+            ? (codexApiCred.key && codexDual.mode !== "subscription"
+                ? "MyAI 的 Codex 会员目录尚未登录，当前仅 API 通道可用。"
+                : "MyAI 的 Codex 独立目录尚未登录，请点击「一键打开登录终端」。")
+            : `当前登录：${accountSummary}`,
           fix_action: loggedOut ? "launch_login" : null,
         });
+        if (codexDual.mode !== "subscription" || codexApiCred.key || codexApiCred.storage === "locked") {
+          const modeLabel: Record<typeof codexDual.mode, string> = {
+            subscription: "仅会员",
+            api_first: "API 优先",
+            subscription_first: "会员优先",
+            api_only: "仅 API",
+          };
+          const effectiveLimit = Math.max(0, codexDual.api_budget_usd - codexDual.api_reserve_usd);
+          checks.push({
+            id: "codex_dual_auth",
+            label: "Codex 双通道策略",
+            status: codexApiCred.storage === "locked" ? "error" : codexApiCred.key ? "ok" : "warn",
+            detail: codexApiCred.storage === "locked"
+              ? `模式：${modeLabel[codexDual.mode]} · API 密钥已锁定，请使用原账户重启或重新保存。`
+              : codexApiCred.key
+              ? `模式：${modeLabel[codexDual.mode]} · 独立 API 密钥已配置，可用消费上限 $${effectiveLimit.toFixed(2)}（预算 $${codexDual.api_budget_usd.toFixed(2)}，预留 $${codexDual.api_reserve_usd.toFixed(2)}）。`
+              : `模式：${modeLabel[codexDual.mode]} · 尚未配置独立 API 密钥。`,
+            fix_action: null,
+          });
+        }
       } catch {
         quotaNote = "点击打开原生终端输入 /status 查 5h/周限额";
         accountSummary = "未能读取登录状态";
@@ -685,6 +718,8 @@ export async function fetchAgentQuota(
       } else if (cred.key && (url.origin === "https://api.moonshot.cn" || url.origin === "https://api.moonshot.ai")) {
         quotas.push(...(await fetchMoonshotBalance(url.origin, cred.key)));
         if (!quotas.length) quotaNote = "暂未能读取 Kimi 余额";
+      } else if (cred.storage === "locked") {
+        quotaNote = "无法解锁密钥";
       } else if (!cred.key && !keyOptional(agent)) {
         quotaNote = "未配置 API 密钥";
       } else {
@@ -712,7 +747,7 @@ export async function fetchAgentQuota(
   } else if (agent.driver === "codex") {
     quotaNote = "点击打开原生终端输入 /status 查 5h/周限额";
   } else if (agent.driver === "claude") {
-    quotaNote = "点击打开原生终端输入 /usage 查 5h/周限额";
+    quotaNote = "尚无有效的 Claude 额度回执。可在原生终端输入 /usage 查看。";
   }
 
   const s = (v: string) => sanitizeDiagnosticText(v, activeSecret);

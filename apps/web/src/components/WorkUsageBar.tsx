@@ -1,4 +1,4 @@
-import { Activity, Coins, Database, Gauge, Hash, Minimize2 } from "lucide-react";
+import { Activity, Coins, Database, Gauge, Hash } from "lucide-react";
 import type { Run } from "@myai/shared/contracts";
 import type { UsageRow } from "../lib/api.ts";
 import { formatCostUsd, formatNumber } from "../lib/agentTheme.ts";
@@ -26,8 +26,8 @@ export function estimateContextWindow(model?: string | null, agentId?: string | 
   return 200_000;
 }
 
-function parseRunContext(run?: Run | null): { used: number | null; window: number | null } {
-  if (!run?.usage_json) return { used: null, window: null };
+function parseRunContext(run?: Run | null): { used: number | null; window: number | null; measured:boolean } {
+  if (!run?.usage_json) return { used: null, window: null, measured:false };
   try {
     const parsed = JSON.parse(run.usage_json) as {
       context_tokens?: unknown;
@@ -44,27 +44,30 @@ function parseRunContext(run?: Run | null): { used: number | null; window: numbe
       typeof parsed.context_window === "number" && parsed.context_window > 0
         ? parsed.context_window
         : null;
-    return { used, window: win };
+    return { used, window: win, measured:typeof parsed.context_tokens==="number" && parsed.context_tokens>0 };
   } catch {
-    return { used: null, window: null };
+    return { used: null, window: null, measured:false };
   }
 }
 
-export function WorkUsageBar({
-  rows,
-  latestRun,
-  latestRunLabel,
-  compactedAfterLatestRun = false,
-  compacting = false,
-  onCompact,
-  onOpen,
-}: {
+export function RoomContextUsage({run,label,reset}:{run:Run|null;label?:string;reset:boolean}) {
+  const lang=useLang();
+  const en=lang==="en";
+  const {used,window:reported,measured}=parseRunContext(run);
+  const limit=reported ?? estimateContextWindow(run?.actual_model_id ?? run?.model_slug,run?.agent_id);
+  const estimate=reported===null || !measured;
+  const percent=used===null ? null : Math.min(100,Math.round(100*used/limit));
+  return <div className="uc-stamp" data-room-context="">
+    <span className="break-all">{en?"Room context":"当前房间上下文"}{!reset && label ? " · "+label : ""}</span>
+    <span>{reset ? (en?"Manual handoff confirmed":"已确认手动交接") :
+      used===null ? (en?"No reading yet":"暂无读数") :
+      <>{estimate && (en?"Estimated ":"估算 ")}{formatNumber(used,lang)} / {formatNumber(limit,lang)} tok · {percent}%</>}</span>
+  </div>;
+}
+
+export function WorkUsageBar({rows,compacting=false,onOpen}: {
   rows: UsageRow[] | null;
-  latestRun?: Run | null;
-  latestRunLabel?: string;
-  compactedAfterLatestRun?: boolean;
   compacting?: boolean;
-  onCompact?: () => void;
   onOpen: () => void;
 }) {
   const t = useT();
@@ -94,27 +97,12 @@ export function WorkUsageBar({
   const duration = rows?.reduce((sum, row) => sum + (row.timing?.duration_ms ?? 0), 0) ?? 0;
   const measured = rows?.reduce((sum, row) => sum + (row.timing?.output_tokens ?? 0), 0) ?? 0;
 
-  const { used: rawCtxUsed, window: reportedWindow } = parseRunContext(latestRun);
-  const ctxUsed = compactedAfterLatestRun ? null : rawCtxUsed;
-  const ctxLimit = reportedWindow ?? estimateContextWindow(latestRun?.actual_model_id ?? latestRun?.model_slug, latestRun?.agent_id);
-  const ctxPct = ctxUsed !== null ? Math.min(100, Math.round((ctxUsed / ctxLimit) * 100)) : null;
-  const isHighContext = ctxPct !== null && ctxPct >= 75;
-  const rawCtxHint = ctxUsed !== null
-    ? (isHighContext
-      ? t.contextMeterHighHint
-      : t.contextMeterHint
-          .replace("{used}", formatNumber(ctxUsed, lang))
-          .replace("{limit}", formatNumber(ctxLimit, lang)))
-    : "";
-  const ctxHint = rawCtxHint && latestRunLabel ? `${latestRunLabel} · ${rawCtxHint}` : rawCtxHint;
-
   const details = [
     t.usageWorkScopeHint,
     t.usageInputTokens + " " + formatNumber(input, lang),
     t.usageCachedTokens + " " + formatNumber(cached, lang),
     t.usageOutputTokens + " " + formatNumber(output, lang),
     t.usageCostUsd + " " + cost,
-    ctxHint,
   ].filter(Boolean).join(" · ");
 
   return (
@@ -130,52 +118,11 @@ export function WorkUsageBar({
           <span><Database size={12} />{t.meterCache} {rate ?? "—"}</span>
           <span><Coins size={12} />{cost}</span>
           {duration > 0 && <span><Gauge size={12} />{(1000 * measured / duration).toLocaleString(lang, { maximumFractionDigits: 1 })} tok/s</span>}
-          {compactedAfterLatestRun ? (
-            <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 font-sans text-[11px] text-[var(--status-ok)]">
-              {t.contextMeterLabel} · {t.contextMeterCompacted}
-            </span>
-          ) : ctxPct !== null && (
-            <span title={ctxHint} className="inline-flex items-center gap-1.5">
-              <span className="font-sans">
-                {latestRunLabel ? `${t.contextMeterLabel} · ${latestRunLabel}` : t.contextMeterLabel}
-              </span>
-              <span className="inline-block h-1.5 w-9 overflow-hidden rounded-full bg-[var(--bg-hover)]">
-                <span
-                  className="block h-full rounded-full transition-all"
-                  style={{
-                    width: `${Math.max(4, ctxPct)}%`,
-                    backgroundColor:
-                      ctxPct >= 90 ? "var(--status-err)" : ctxPct >= 75 ? "var(--status-warn)" : "var(--accent-primary)",
-                  }}
-                />
-              </span>
-              <span
-                className={
-                  ctxPct >= 90
-                    ? "text-[var(--status-err)]"
-                    : ctxPct >= 75
-                      ? "text-[var(--status-warn)]"
-                      : undefined
-                }
-              >
-                {ctxPct}%
-              </span>
-            </span>
-          )}
         </> : t.usageNoData}
       </button>
-      {isHighContext && onCompact && (
-        <button
-          type="button"
-          disabled={compacting}
-          onClick={onCompact}
-          title={t.contextMeterHighHint}
-          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2 py-0.5 font-sans text-[11px] font-medium text-[var(--status-warn)] transition hover:bg-[var(--status-warn)]/20 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <Minimize2 size={11} />
-          <span>{compacting ? t.compactingRoom : t.compactRoomBtn}</span>
-        </button>
-      )}
+      {compacting && <span role="status" className="text-[11px] text-[var(--text-secondary)]">
+        {lang==="en"?"Organizing context…":"正在整理上下文…"}
+      </span>}
     </div>
   );
 }

@@ -58,7 +58,7 @@ async function boot(origin: string, ownsLock=true) {
     webContents = contents;
     loadURL = load;
   }
-  vi.doMock("electron",()=>({app,Tray:class {constructor(){return tray;}}, Menu:{buildFromTemplate:menus},nativeImage:{createFromBitmap:(b:Buffer)=>b},BrowserWindow:Window,shell:{openExternal:external},dialog:{showErrorBox:error}}));
+  vi.doMock("electron",()=>({app,ipcMain:new EventEmitter(),Tray:class {constructor(){return tray;}}, Menu:{buildFromTemplate:menus},nativeImage:{createFromBitmap:(b:Buffer)=>b},BrowserWindow:Window,shell:{openExternal:external},dialog:{showErrorBox:error}}));
   await import("../src/main.ts");
   return {load,contents,external,error,win,getWindow:() => instance,getWindowOptions:() => windowOptions,tray,menus,socket,finished:()=>finished};
 }
@@ -232,7 +232,7 @@ it("resolves packaged app root and userData config when daemon lives directly un
     isFocused = () => false;
   }
   vi.doMock("electron", () => ({
-    app,
+    app,ipcMain:new EventEmitter(),
     Tray: class { constructor() { return tray; } },
     Menu: { buildFromTemplate: vi.fn((items) => items) },
     nativeImage: { createFromBitmap: (b: Buffer) => b },
@@ -307,7 +307,7 @@ it("confirms before quitting when active write runs are in progress", async () =
     isDestroyed = () => false;
   }
   vi.doMock("electron", () => ({
-    app,
+    app,ipcMain:new EventEmitter(),
     Tray: class { constructor() { return tray; } },
     Menu: { buildFromTemplate: vi.fn((items) => items) },
     nativeImage: { createFromBitmap: (b: Buffer) => b },

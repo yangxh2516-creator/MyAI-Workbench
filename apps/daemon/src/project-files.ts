@@ -7,7 +7,7 @@ const ignored = new Set([".git", "node_modules", "dist", "release", ".next", "__
 export function sensitiveWorkspaceName(name:string) {
   const lower = name.toLowerCase();
   if (lower === ".env.example" || lower === ".env.sample") return false;
-  return [".claude",".codex",".gemini","secrets.json",".npmrc",".git-credentials"].includes(lower) || lower.endsWith(".pfx") || lower === ".ssh" || lower === ".env" || lower.startsWith(".env.") ||
+  return [".claude",".codex",".myai-codex",".gemini","secrets.json",".npmrc",".git-credentials"].includes(lower) || lower.endsWith(".pfx") || lower === ".ssh" || lower === ".env" || lower.startsWith(".env.") ||
     /\.(pem|key|p12)$/.test(lower) || /^(id_rsa|id_ed25519)/.test(lower);
 }
 

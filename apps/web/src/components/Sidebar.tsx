@@ -1,7 +1,8 @@
 import { AgentAvatar } from "./AgentAvatar.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ChevronsDownUp, ChevronsUpDown, LayoutDashboard, Search, SquarePen,
   AlertTriangle,
   Archive,
   ArchiveRestore,
@@ -13,6 +14,7 @@ import {
   Inbox,
   Layers,
   MessageSquare,
+  PanelLeftClose,
   Pencil,
   Plus,
   RefreshCw,
@@ -52,9 +54,11 @@ interface SidebarProps {
   onRenameWork?: (workId: string, title: string) => Promise<void>;
   onRefreshHealth: () => void;
   onOpenSettings: () => void;
+  onOpenBrief?: (archived:ReadonlySet<string>)=>void;
   onOpenInbox?: () => void;
   inboxCount?: number;
   onSelectEngine: (agentId: AgentId) => void;
+  onToggleCollapse?: () => void;
 }
 
 function formatSidebarQuota(
@@ -121,8 +125,47 @@ function formatSidebarQuota(
   return null;
 }
 
+function formatCodexDualSidebar(codex: NonNullable<AgentInfo["codex_auth"]>, en: boolean) {
+  if (codex.config.mode === "subscription" && !codex.api_key_configured && !codex.api_paused_reason) return null;
+  const spent = codex.api_spent_usd.toFixed(2);
+  const limit = codex.api_effective_limit_usd.toFixed(2);
+  const runsLabel = en ? `${codex.api_runs} runs` : `${codex.api_runs} 次运行`;
+  const tooltip = [
+    en
+      ? `Codex dual-channel · Period est. $${spent} / $${limit} (${runsLabel})`
+      : `Codex 双通道 · 本期已估 $${spent} / 安全上限 $${limit}（${runsLabel}）`,
+    codex.fallback_reason,
+  ].filter(Boolean).join("\n");
+  if (codex.active_channel === "api") {
+    return {
+      text: en ? `API · est. $${spent}/$${limit}` : `API 通道 · 已估 $${spent}/$${limit}`,
+      tooltip,
+      tone: "api" as const,
+    };
+  }
+  if (codex.active_channel === "paused") {
+    return {
+      text: en ? `Paused · API $${spent}/$${limit}` : `已暂停 · API $${spent}/$${limit}`,
+      tooltip,
+      tone: "warn" as const,
+    };
+  }
+  if (codex.fallback_reason) {
+    return {
+      text: en ? `Sub (fallback) · API $${spent}/$${limit}` : `会员通道（已切回）· API $${spent}/$${limit}`,
+      tooltip,
+      tone: "warn" as const,
+    };
+  }
+  return {
+    text: en ? `Subscription · backup API $${spent}/$${limit}` : `会员通道 · 备用 API $${spent}/$${limit}`,
+    tooltip,
+    tone: "muted" as const,
+  };
+}
+
 export function Sidebar({
-  width = 248,
+  width = 304,
   works,
   activeWorkId,
   runningWorkIds,
@@ -140,9 +183,11 @@ export function Sidebar({
   onRenameWork,
   onRefreshHealth,
   onOpenSettings,
+  onOpenBrief,
   onOpenInbox,
   inboxCount = 0,
   onSelectEngine,
+  onToggleCollapse,
 }: SidebarProps) {
   const t = useT();
   const lang = useLang();
@@ -189,6 +234,25 @@ export function Sidebar({
     }
   });
   const [showArchived, setShowArchived] = useState(false);
+  const [query, setQuery] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [enginesOpen, setEnginesOpen] = useState(() => {
+    try { return localStorage.getItem("myai:enginesOpen") === "true"; } catch { return false; }
+  });
+  const en = lang === "en";
+  const filter = query.trim().toLowerCase();
+  const matches = (w: Work) => w.title.toLowerCase().includes(filter) || Boolean(w.root_path?.toLowerCase().includes(filter));
+  useEffect(() => {
+    const focusSearch = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || !(event.ctrlKey || event.metaKey) ||
+          event.altKey || event.shiftKey || event.key.toLowerCase() !== "k" ||
+          document.querySelector('[aria-modal="true"], [data-popup]') || !searchRef.current?.getClientRects().length) return;
+      event.preventDefault();
+      searchRef.current.select();
+    };
+    window.addEventListener("keydown", focusSearch);
+    return () => window.removeEventListener("keydown", focusSearch);
+  }, []);
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
   const toggleArchiveWork = (work: Work) => {
     setArchivedIds((prev) => {
@@ -207,7 +271,8 @@ export function Sidebar({
     });
   };
   const activeWorks = useMemo(() => works.filter((w) => !archivedSet.has(w.id)), [works, archivedSet]);
-  const archivedWorks = useMemo(() => works.filter((w) => archivedSet.has(w.id)), [works, archivedSet]);
+  const allArchivedWorks = useMemo(() => works.filter((w) => archivedSet.has(w.id)), [works, archivedSet]);
+  const archivedWorks = filter ? allArchivedWorks.filter(matches) : allArchivedWorks;
 
   const [workListView, setWorkListView] = useState<"grouped" | "flat">(() => {
     try {
@@ -250,13 +315,12 @@ export function Sidebar({
     }
   });
   const collapsedGroupSet = useMemo(() => new Set(collapsedGroups), [collapsedGroups]);
-  const toggleGroupCollapse = (key: string) => {
-    setCollapsedGroups((prev) => {
-      const next = prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key];
-      try { window.localStorage.setItem("myai:collapsedWorkGroups", JSON.stringify(next)); } catch { /* ignore */ }
-      return next;
-    });
+  const saveCollapsed = (next: string[]) => {
+    setCollapsedGroups(next);
+    try { window.localStorage.setItem("myai:collapsedWorkGroups", JSON.stringify(next)); } catch { /* local only */ }
   };
+  const toggleGroupCollapse = (key: string) => saveCollapsed(collapsedGroupSet.has(key)
+    ? collapsedGroups.filter(k => k !== key) : [...collapsedGroups, key]);
 
   const orderedActiveWorks = useMemo(() => {
     if (workOrder.length === 0) return activeWorks;
@@ -329,6 +393,14 @@ export function Sidebar({
     return list;
   }, [orderedActiveWorks, lang]);
 
+  const allCollapsed = workGroups.every(group => collapsedGroupSet.has(group.key));
+  const filteredWorks = filter ? orderedActiveWorks.filter(matches) : orderedActiveWorks;
+  const toggleAllLabel = allCollapsed ? (en ? "Expand all" : "展开全部") : (en ? "Collapse all" : "收起全部");
+  const available = enabledAgents.filter(a => {
+    const health = healthMap.get(a.agent_id);
+    return health?.command_available && health.auth_status !== "logged_out" && health.ssh_connected !== false;
+  }).length;
+
   const openNewWorkModal = (presetPath?: string | null) => {
     setRootPath(presetPath !== undefined ? (presetPath ?? "") : (globalSettings.defaultRootPath ?? ""));
     setRigor(globalSettings.defaultRigorLevel);
@@ -395,67 +467,56 @@ export function Sidebar({
   return (
     <aside
       style={{ width }}
-      className="flex h-full shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)]"
+      className="work-rail flex h-full shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)]"
     >
-      {/* Brand Header -> Opens Global Settings */}
-      <div className="flex items-center justify-between px-3 pt-3.5 pb-2.5">
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          title={t.globalSettings}
-          className="group flex min-w-0 flex-1 cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-left transition hover:bg-[var(--bg-hover)]"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--ink-header)] text-white">
-              <Layers className="h-3.5 w-3.5 text-white" />
-            </div>
-            <div className="min-w-0">
-              <div className="truncate text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
-                {t.appName}
-              </div>
-              <div className="truncate text-[12px] text-[var(--text-muted)]">{t.appSubtitle}</div>
-            </div>
-          </div>
-          <Settings className="h-4 w-4 shrink-0 text-[var(--text-muted)] transition group-hover:text-[var(--text-primary)]" />
+      <div className="flex items-center gap-1 pr-2">
+        <button type="button" className="rail-brand min-w-0 flex-1" onClick={onOpenSettings} title={t.globalSettings}>
+          <span><Layers size={20}/></span>{t.appName}<Settings size={18}/>
         </button>
-      </div>
-
-      {/* New Work & Global Inbox Actions */}
-      <div className="flex items-center gap-1.5 px-3 pb-3">
-        <button
-          type="button"
-          onClick={() => openNewWorkModal()}
-          className="flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-[13px] font-medium text-[var(--text-primary)] shadow-[0_1px_2px_rgba(26,24,22,0.04)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-panel)]"
-        >
-          <Plus className="h-4 w-4 text-[var(--accent-primary)]" />
-          <span className="truncate">{t.newWork}</span>
-        </button>
-        {onOpenInbox && (
+        {onToggleCollapse && (
           <button
             type="button"
-            data-open-inbox
-            onClick={onOpenInbox}
-            title={lang === "en" ? "Global Inbox (active, failed, decisions, proposals)" : "全局待处理收件箱（运行中 / 报错 / 待拍板 / 黑板提案）"}
-            className={`relative inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-2 text-[12px] font-medium shadow-[0_1px_2px_rgba(26,24,22,0.04)] transition ${
-              inboxCount > 0
-                ? "border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)]"
-                : "border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-            }`}
+            data-toggle-sidebar="collapse"
+            onClick={onToggleCollapse}
+            title={en ? "Collapse sidebar" : "收起左侧栏"}
+            aria-label={en ? "Collapse sidebar" : "收起左侧栏"}
+            className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <Inbox className="h-3.5 w-3.5" />
-            <span>{lang === "en" ? "Inbox" : "待处理"}</span>
-            {inboxCount > 0 && (
-              <span className="rounded-full bg-[var(--accent-primary)] px-1.5 py-0.2 text-[10px] font-semibold leading-tight text-white">
-                {inboxCount > 99 ? "99+" : inboxCount}
-              </span>
-            )}
+            <PanelLeftClose size={16} />
           </button>
         )}
       </div>
-
-      {/* Work List */}
-      <div className="flex items-center justify-between px-4 pt-1.5 pb-1.5">
-        <span className="text-[12px] font-medium text-[var(--text-muted)]">{t.workList}</span>
+      <label className="rail-search">
+        <Search size={16}/>
+        <input ref={searchRef} type="search" value={query}
+          aria-label={en ? "Search projects and works" : "搜索项目或工作"}
+          placeholder={en ? "Search projects and works" : "搜索项目或工作"}
+          onChange={e=>setQuery(e.target.value)}
+          onKeyDown={e=>{ if (e.key==="Escape" && !e.nativeEvent.isComposing) {
+            e.stopPropagation(); e.preventDefault(); setQuery("");
+          } }}/>
+        {!query && <kbd>Ctrl K</kbd>}
+      </label>
+      <div role="group" aria-label={t.workList} className="rail-nav">
+        <button type="button" onClick={()=>openNewWorkModal()}><SquarePen/>{t.newWork}</button>
+        {onOpenBrief && <button type="button" data-open-brief onClick={()=>onOpenBrief(archivedSet)}
+          title={en?"Daily brief, workloads and next steps":"每日简报、成员占用与下一步"}>
+          <LayoutDashboard/>{en?"Work overview":"工作总览"}
+        </button>}
+        {onOpenInbox && <button type="button" data-open-inbox onClick={onOpenInbox}
+          title={en?"Inbox (completed, stopped, errors and decisions)":"全局待处理（已完成 / 已停止 / 报错 / 需要你决定）"}>
+          <Inbox/>{en ? "Inbox" : "待处理"}
+          {inboxCount>0 && <span>{inboxCount>99?"99+":inboxCount}</span>}
+        </button>}
+      </div>
+      <div className="rail-heading">
+        <strong>{workListView==="grouped" ? (en?"Projects":"项目") : t.workList}</strong>
+        {workListView==="grouped" && !filter && workGroups.length>0 &&
+          <button type="button" aria-label={toggleAllLabel} title={toggleAllLabel}
+            onClick={()=>saveCollapsed(allCollapsed ? [] : workGroups.map(g=>g.key))}>
+            {allCollapsed ? <ChevronsUpDown size={14}/> : <ChevronsDownUp size={14}/>}
+            <span>{toggleAllLabel}</span>
+          </button>}
         {activeWorks.length > 0 && (
           <button
             type="button"
@@ -468,14 +529,14 @@ export function Sidebar({
             onClick={toggleWorkListView}
             className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            {workListView === "grouped"
-              ? (lang === "en" ? "By Project" : "按项目")
-              : (lang === "en" ? "Flat" : "平铺")}
+            {workListView === "grouped" ? (en ? "Flat" : "平铺") : (en ? "Group" : "按项目")}
           </button>
         )}
       </div>
-      <div className="flex-1 overflow-y-auto px-2.5 pb-3">
-        {works.length === 0 ? (
+      <div className="rail-list min-h-0 flex-1 overflow-y-auto px-2.5 pb-3">
+        {filter && !filteredWorks.length && !archivedWorks.length ? (
+          <p className="px-2 py-5 text-center text-sm text-[var(--text-muted)]" role="status">{en?"No matching works":"没有匹配的工作"}</p>
+        ) : works.length === 0 ? (
           <div className="px-2 py-6 text-center text-[12.5px] text-[var(--text-muted)]">
             {t.emptyWorks}
           </div>
@@ -492,7 +553,11 @@ export function Sidebar({
                   <div
                     key={work.id}
                     data-work-item={work.id}
-                    draggable={renamingId !== work.id}
+                    aria-current={active ? "page" : undefined}
+                    title={[work.title,work.rigor_level === "L1" ? t.rigorL1 : t.rigorL0,
+                      work.members.length+t.memberCountSuffix,work.work_mode === "standard" ? "" :
+                      work.work_mode === "chat" ? t.workModeChat : t.workModeAutonomous].filter(Boolean).join(" · ")}
+                    draggable={!filter && renamingId !== work.id}
                     onDragStart={(e) => {
                       setDraggingWorkId(work.id);
                       e.dataTransfer.effectAllowed = "move";
@@ -527,22 +592,24 @@ export function Sidebar({
                       setDraggingWorkId(null);
                       setDragOverWorkId(null);
                     }}
+                    tabIndex={0} role="link" aria-label={work.title}
+                    onKeyDown={e=>{
+                      if (e.target===e.currentTarget && (e.key==="Enter" || e.key===" ")) {
+                        e.preventDefault(); onSelectWork(work.id);
+                      }
+                    }}
                     onClick={() => onSelectWork(work.id)}
-                    className={`group flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 transition ${
+                    className={`rail-work group flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 transition ${
                       isDragOver ? "border-t-2 border-[var(--accent-primary)]" : ""
                     } ${
                       draggingWorkId === work.id ? "opacity-50" : ""
                     } ${
-                      active
-                        ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-[0_1px_3px_rgba(26,24,22,0.06)]"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/80 hover:text-[var(--text-primary)]"
+                      active ? "is-current" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                     }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        {running ? (
-                          <span className="dot-pulse h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--status-running)] ring-2 ring-[var(--status-running)]/25" />
-                        ) : work.root_path ? (
+                        {groupKey ? null : work.root_path ? (
                           <Folder className={`h-3.5 w-3.5 shrink-0 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`} />
                         ) : (
                           <MessageSquare className={`h-3.5 w-3.5 shrink-0 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`} />
@@ -576,8 +643,7 @@ export function Sidebar({
                               setRenamingId(work.id);
                               setRenameDraft(work.title);
                             }}
-                            title={onRenameWork ? `${work.title}（双击重命名，可拖拽排序）` : work.title}
-                            className="truncate text-[13px] font-medium"
+                            className="rail-name truncate text-[13px] font-medium"
                           >
                             {work.title}
                           </span>
@@ -593,7 +659,7 @@ export function Sidebar({
                         {running && (
                           <span
                             data-work-running-badge={work.id}
-                            className="inline-flex shrink-0 items-center rounded-full bg-[var(--status-running)]/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--status-running)]"
+                            className="rail-running" title={en ? "Running" : "工作中"}
                           >
                             {lang === "en" ? "Running" : "工作中"}
                           </span>
@@ -607,21 +673,11 @@ export function Sidebar({
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 pl-5.5 text-[12px] text-[var(--text-muted)]">
-                        <span>{work.rigor_level === "L1" ? t.rigorL1 : t.rigorL0}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {work.members.length}
-                          {t.memberCountSuffix}
-                        </span>
-                        {work.work_mode !== "standard" && (
-                          <span className="rounded bg-[var(--accent-soft)] px-1.5 text-[11px] font-medium text-[var(--accent-primary)]">
-                            {work.work_mode === "chat" ? t.workModeChat : t.workModeAutonomous}
-                          </span>
-                        )}
-                      </div>
+                      {work.work_mode !== "standard" && <div className="text-[11px] text-[var(--text-muted)]">
+                        {work.work_mode === "chat" ? t.workModeChat : t.workModeAutonomous}
+                      </div>}
                     </div>
-                    <div className="ml-1 flex shrink-0 items-center gap-0.5">
+                    <div className="rail-actions flex shrink-0 items-center">
                       {onRenameWork && renamingId !== work.id && (
                         <button
                           type="button"
@@ -665,33 +721,36 @@ export function Sidebar({
               };
 
               if (workListView === "flat") {
-                return orderedActiveWorks.map((work) => renderWorkRow(work));
+                return filteredWorks.map((work) => renderWorkRow(work));
               }
 
-              return workGroups.map((group) => {
-                const collapsed = collapsedGroupSet.has(group.key);
+              return workGroups.map((group, index) => {
+                const rows = filter ? group.items.filter(matches) : group.items;
+                if (!rows.length) return null;
+                const collapsed = !filter && collapsedGroupSet.has(group.key);
                 const groupRunning = group.items.some((w) => runningWorkIds.has(w.id));
                 const groupMention = group.items.some((w) => w.id !== activeWorkId && mentionedWorkIds?.has(w.id));
                 const groupUnread = group.items.some((w) => w.id !== activeWorkId && !runningWorkIds.has(w.id) && unreadWorkIds?.has(w.id));
                 return (
-                  <div key={group.key} data-work-group={group.key} className="pb-1">
-                    <div className="group/hdr flex items-center justify-between gap-1 rounded-md px-1.5 py-1 text-[11.5px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)]/60">
+                  <div key={group.key} data-work-group={group.key} data-tone={index%5}>
+                    <div className="rail-project group/hdr flex items-center justify-between gap-1 rounded-lg">
                       <button
                         type="button"
+                        disabled={!!filter} aria-expanded={!collapsed}
                         onClick={() => toggleGroupCollapse(group.key)}
                         title={group.rootPath ?? group.label}
                         className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left hover:text-[var(--text-primary)]"
                       >
                         {collapsed ? <ChevronRight className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
                         {group.rootPath ? (
-                          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]/80" />
+                          <FolderOpen className="project-icon"/>
                         ) : (
                           <MessageSquare className="h-3.5 w-3.5 shrink-0" />
                         )}
                         <span className="truncate">{group.label}</span>
-                        <span className="shrink-0 text-[10.5px] opacity-70">({group.items.length})</span>
+                        {collapsed && <span className="rail-count">{rows.length}</span>}
                         {collapsed && groupRunning && (
-                          <span className="dot-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-running)]" />
+                          <span className="rail-running" title={en ? "Running" : "工作中"}>{en ? "Running" : "工作中"}</span>
                         )}
                         {collapsed && groupMention && (
                           <span className="inline-flex shrink-0 items-center rounded-full bg-[var(--status-warn)] px-1 py-0.5 text-[9.5px] font-semibold leading-none text-white">
@@ -720,8 +779,8 @@ export function Sidebar({
                       </button>
                     </div>
                     {!collapsed && (
-                      <div className="mt-0.5 space-y-1 pl-1.5">
-                        {group.items.map((work) => renderWorkRow(work, group.key))}
+                      <div className="rail-branch">
+                        {rows.map((work) => renderWorkRow(work, group.key))}
                       </div>
                     )}
                   </div>
@@ -734,12 +793,13 @@ export function Sidebar({
                 <button
                   type="button"
                   data-archived-works-toggle
+                  disabled={!!filter} aria-expanded={showArchived || !!filter}
                   onClick={() => setShowArchived((v) => !v)}
                   className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-secondary)]"
                 >
-                  {showArchived ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                  {showArchived || filter ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                   <Archive className="h-3 w-3" />
-                  <span>已归档 ({archivedWorks.length})</span>
+                  <span>{en?"Archived":"已归档"} ({archivedWorks.length})</span>
                   {!showArchived && archivedWorks.some((w) => w.id !== activeWorkId && !runningWorkIds.has(w.id) && unreadWorkIds?.has(w.id)) && (
                     <span
                       data-archived-unread-dot
@@ -747,7 +807,7 @@ export function Sidebar({
                     />
                   )}
                 </button>
-                {showArchived && (
+                {(showArchived || !!filter) && (
                   <div className="mt-1 space-y-1 pl-1">
                     {archivedWorks.map((work) => {
                       const active = work.id === activeWorkId;
@@ -811,12 +871,20 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Engine Status List -> Compact frameless rows */}
-      <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-3 py-2.5">
-        <div className="mb-1.5 flex items-center justify-between px-1">
-          <span className="text-[12px] font-medium text-[var(--text-muted)]">
+      <div className="rail-engines">
+        <div className="flex items-center">
+          <button className="rail-summary" type="button" title={en ? "Engine availability and quotas" : "查看引擎状态与额度"} aria-expanded={enginesOpen} onClick={()=>{
+            setEnginesOpen(!enginesOpen);
+            try { localStorage.setItem("myai:enginesOpen", String(!enginesOpen)); } catch { /* local only */ }
+          }}>
+            <span className="rail-indicator" data-ready={available>0}/>
             {t.engineStatus}
-          </span>
+            <small>{available}/{enabledAgents.length} {en?"available":"可用"}</small>
+            {!enginesOpen && <span className="rail-logos" aria-hidden="true">
+              {enabledAgents.slice(0,5).map(a=><AgentAvatar key={a.agent_id} id={a.agent_id} label={a.label}/>)}
+            </span>}
+            {enginesOpen ? <ChevronDown size={15}/> : <ChevronRight size={15}/>}
+          </button>
           <button
             type="button"
             onClick={onRefreshHealth}
@@ -827,14 +895,21 @@ export function Sidebar({
             <RefreshCw className={`h-3.5 w-3.5 ${refreshingHealth ? "animate-spin" : ""}`} />
           </button>
         </div>
-        <div className="max-h-[290px] space-y-0.5 overflow-y-auto">
+        <div hidden={!enginesOpen} className="max-h-[min(290px,32vh)] space-y-0.5 overflow-y-auto">
           {agents.map((agent) => {
             const health = healthMap.get(agent.agent_id);
             const colors = agentColors(agent.agent_id);
             const ok = agent.enabled && (health?.command_available ?? false);
+            const codexDualInfo = agent.enabled && agent.codex_auth
+              ? formatCodexDualSidebar(agent.codex_auth, en)
+              : null;
+            const apiChannelActive = agent.codex_auth?.active_channel === "api";
+            const loggedOut = ok && health?.auth_status === "logged_out" && !apiChannelActive;
+            const unknownLogin = ok && agent.driver === "codex" && health?.auth_status === "unknown" && !apiChannelActive;
             const rawQuota = quotaMap?.get(agent.agent_id);
-            const quotaInfo =
-              agent.enabled && (ok || rawQuota?.reset_at || (rawQuota?.quotas.length ?? 0) > 0)
+            const quotaInfo = loggedOut
+              ? { text: t.codexLoginHint, tooltip: t.codexLoginHint, isWarn: true }
+              : agent.enabled && (ok || rawQuota?.reset_at || (rawQuota?.quotas.length ?? 0) > 0)
                 ? formatSidebarQuota(rawQuota, lang, t, refreshingQuotas)
                 : null;
             const fileUnreachable = health?.files_reachable === false;
@@ -855,6 +930,8 @@ export function Sidebar({
               ? t.engineManualOff
               : !health && refreshingHealth
                 ? t.checking
+                : loggedOut ? t.authLoggedOut
+                : unknownLogin ? t.authUnknown
                 : authStatus === "expired"
                   ? t.authExpired
                   : authStatus === "missing_key"
@@ -878,7 +955,7 @@ export function Sidebar({
               agent.driver === "openai-api" && agent.allow_workspace_files === false ? t.chatOnlyBadge : null,
               orphans > 0 ? `${t.orphanProcessesPrefix}${orphans}` : null,
             ].filter(Boolean).join(" · ");
-            const isCliQuotaHint = isCli && agent.enabled && Boolean(quotaInfo && !rawQuota?.quotas.length && !rawQuota?.reset_at && rawQuota?.quota_note);
+            const isCliQuotaHint = loggedOut || isCli && agent.enabled && Boolean(quotaInfo && !rawQuota?.quotas.length && !rawQuota?.reset_at && rawQuota?.quota_note);
             return (
               <div
                 key={agent.agent_id}
@@ -896,7 +973,7 @@ export function Sidebar({
                       style={{
                         backgroundColor: !ok
                           ? "var(--border-strong)"
-                          : networkDown || lastError || authStatus === "expired"
+                          : loggedOut || unknownLogin || networkDown || lastError || authStatus === "expired"
                             ? "var(--status-err)"
                             : colors.dot,
                       }}
@@ -940,7 +1017,7 @@ export function Sidebar({
                           ? "text-[var(--text-muted)]"
                           : !health && refreshingHealth
                             ? "text-[var(--text-muted)]"
-                            : authStatus === "expired"
+                            : loggedOut || unknownLogin || authStatus === "expired"
                               ? "text-[var(--status-err)]"
                               : authStatus === "missing_key"
                                 ? "text-[var(--status-warn)]"
@@ -956,13 +1033,29 @@ export function Sidebar({
                     <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100" />
                   </div>
                 </button>
+                {codexDualInfo && (
+                  <div
+                    data-sidebar-codex-channel={agent.codex_auth?.active_channel}
+                    title={codexDualInfo.tooltip}
+                    onClick={() => onSelectEngine(agent.agent_id)}
+                    className={`mt-0.5 w-full cursor-pointer truncate pl-4 font-mono text-[10.5px] ${
+                      codexDualInfo.tone === "api"
+                        ? "font-medium text-[var(--accent-primary)]"
+                        : codexDualInfo.tone === "warn"
+                          ? "font-medium text-[var(--status-warn)]"
+                          : "text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {codexDualInfo.text}
+                  </div>
+                )}
                 {quotaInfo && (
                   isCliQuotaHint ? (
                     <button
                       type="button"
                       title={quotaInfo.tooltip}
                       onClick={() => {
-                        void api.launchLogin(agent.agent_id, "interactive").catch(() => onSelectEngine(agent.agent_id));
+                        void api.launchLogin(agent.agent_id, loggedOut ? "login" : "interactive").catch(() => onSelectEngine(agent.agent_id));
                       }}
                       className="mt-0.5 flex w-full cursor-pointer items-center gap-1 truncate pl-4 text-left text-[10.5px] text-[var(--text-muted)] transition hover:text-[var(--accent-primary)] hover:underline"
                     >

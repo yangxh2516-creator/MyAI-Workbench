@@ -1,16 +1,22 @@
+import { SideChat } from "./SideChat.tsx";
 import { api, type SlashCommand, type Workflow } from "../lib/api.ts";
-import type { Message, WritePolicy } from "@myai/shared/contracts";
+import { mentionIndex, scanMentions } from "@myai/shared/mentions";
+import type { Message, Run, WritePolicy } from "@myai/shared/contracts";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, Check, ChevronUp, Clock, FileText, GripVertical, ImagePlus, Info, Pencil, Play, Quote, Scissors, Send, Shield, ShieldAlert, ShieldCheck, Split, Terminal, Workflow as WorkflowIcon, X, Zap } from "lucide-react";
-import { useT } from "../lib/i18n.tsx";
+import { AlertTriangle, Check, ChevronUp, Clock, FileText, MessagesSquare, GripVertical, ImagePlus, Info, Pencil, Play, Quote, Scissors, Send, Shield, ShieldAlert, ShieldCheck, Split, Terminal, Workflow as WorkflowIcon, X, Zap } from "lucide-react";
+import { useLang, useT } from "../lib/i18n.tsx";
 import type { AgentHealth, AgentId, AgentInfo, RoomId, SendMessagePayload, WorkMode } from "../lib/api.ts";
 import { agentColors, isAgentBlockedByFiles } from "../lib/agentTheme.ts";
 import {
-  mainMentionNames,
-  mentionTokenForAgent,
+  appendDroppedFilePaths,
   findBlockedMainTargets,
+  isUnsupportedExtractError,
   isWriteDisabledForTargets,
   resolveComposerTargets,
+  resolveLocalFilePath,
+  shouldPreferPastedText,
+  steeringTarget,
+  type DesktopFileBridge,
 } from "../lib/composerRules.ts";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox.tsx";
 
@@ -73,6 +79,8 @@ interface ComposerProps {
   healthMap: ReadonlyMap<AgentId, AgentHealth>;
   sending: boolean;
   hasActiveRuns?: boolean;
+  roomRuns?: readonly Run[];
+  onSteer?: (runId: string, content: string, requestId: string, imageIds?:string[]) => Promise<boolean>;
   queuedMessages?: readonly QueuedComposerItem[];
   sendingQueueId?: string | null;
   canSendQueuedItem?: (item: QueuedComposerItem) => boolean;
@@ -134,6 +142,8 @@ export function Composer({
   healthMap,
   sending,
   hasActiveRuns = false,
+  roomRuns = [],
+  onSteer,
   queuedMessages = [],
   sendingQueueId = null,
   canSendQueuedItem,
@@ -177,6 +187,7 @@ export function Composer({
   soloHeaderSlot,
 }: ComposerProps) {
   const t = useT();
+  const en = useLang() === "en";
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashNotice, setSlashNotice] = useState<{ kind: "unknown" | "info"; cmd?: string; message: string } | null>(null);
   const INTENTS: Array<{ key: HumanIntent; label: string; hint: string }> = [
@@ -263,6 +274,7 @@ export function Composer({
   const [reordering, setReordering] = useState(false);
   const reorderingRef = useRef(false);
   const didDragRef = useRef(false);
+  const [deepCheck,setDeepCheck]=useState(false);
   const [blindMode, setBlindMode] = useState(false);
   const dispatchModeStorageKey = `myai:dispatchMode:${workId ?? "default"}`;
   const readDispatchMode = (key: string): "serial" | "parallel" => {
@@ -298,6 +310,7 @@ export function Composer({
       return next;
     });
   };
+  useEffect(()=>{setDeepCheck(false);},[workId,room,blindMode]);
   const [blindTargets, setBlindTargets] = useState<AgentId[]>([]);
   const pinnedTargetsKey = `myai:mainTargets:${workId ?? "default"}`;
   const [pinnedTargets, setPinnedTargets] = useState<AgentId[]>(() => {
@@ -386,6 +399,7 @@ export function Composer({
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const capturingScreenshotRef = useRef(false);
   const [imageError, setImageError] = useState<string | null>(null);
+  const [attachNotice, setAttachNotice] = useState<string | null>(null);
   const [workflowOpen, setWorkflowOpen] = useState(false);
   const [workflows, setWorkflows] = useState<Workflow[] | null>(null);
   const [workflowsLoading, setWorkflowsLoading] = useState(false);
@@ -468,28 +482,12 @@ export function Composer({
     }
   }, [text]);
 
-  const mentionTokens = useMemo(() => {
-    const spans: Array<{ start: number; end: number; target: string }> = [];
-    if (room === "main" && !blindMode && text) {
-      const aliasToId = new Map<string, string>([["all", "all"]]);
-      for (const a of agents) {
-        aliasToId.set(a.agent_id.toLowerCase(), a.agent_id);
-        const lbl = a.label.trim().toLowerCase();
-        if (lbl && lbl !== "all") aliasToId.set(lbl, a.agent_id);
-      }
-      const re = /(^|[\s\u3000(（\[【,，。!！?？:：;；])(@([a-zA-Z][a-zA-Z0-9_-]{1,23}|all))(?=$|[\s\u3000)）\]】,，。!！?？:：;；])/g;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(text)) !== null) {
-        const mapped = aliasToId.get(m[3]!.toLowerCase());
-        if (!mapped) continue;
-        const start = m.index + m[1]!.length;
-        const end = start + m[2]!.length;
-        spans.push({ start, end, target: mapped });
-      }
-    }
-    return spans;
-  }, [room, blindMode, text, agents]);
-
+  const memberNames = useMemo(() => mentionIndex(agents), [agents]);
+  const mentions = useMemo(() => room === "main" && !blindMode ? scanMentions(text, memberNames) : [],
+    [room, blindMode, text, memberNames]);
+  // Even an unresolved name must suppress pinned recipients and implicit chat.
+  const hasMentionInMain = mentions.length > 0;
+  const mentionTokens = mentions.flatMap(({start, end, target}) => target ? [{start, end, target}] : []);
   const hasMentionHighlights = mentionTokens.length > 0;
 
   const editingItem = useMemo(
@@ -683,15 +681,27 @@ export function Composer({
   const attachFiles = async (files: FileList | File[]) => {
     if (!workId) return;
     setImageError(null);
+    setAttachNotice(null);
     const list = Array.from(files);
+    const desktopBridge = (window as Window & { myaiDesktop?: DesktopFileBridge }).myaiDesktop;
+    const droppedPaths: { path: string; reason: "large" | "unsupported" }[] = [];
+    const tryPathFallback = (file: File, reason: "large" | "unsupported"): boolean => {
+      const localPath = resolveLocalFilePath(file, desktopBridge);
+      if (!localPath) return false;
+      droppedPaths.push({ path: localPath, reason });
+      return true;
+    };
+    // React state in this handler is a snapshot for the whole batch.
+    let imageSlots=4-pendingImages.length, docSlots=4-pendingDocs.length;
     for (const file of list) {
       const imageMime = inferImageMime(file);
       if (imageMime) {
-        if (pendingImages.length >= 4) {
+        if (imageSlots <= 0) {
           setImageError(t.attachImageLimit);
-          break;
+          continue;
         }
         if (file.size > MAX_IMAGE_BYTES) {
+          if (tryPathFallback(file, "large")) continue;
           setImageError(t.attachImageTooLarge);
           continue;
         }
@@ -708,6 +718,7 @@ export function Composer({
             mime: imageMime,
             data_base64: dataUrl,
           });
+          imageSlots--;
           setPendingImages((prev) =>
             prev.length >= 4 ? prev : [...prev, { id: uploaded.id, name: uploaded.name, dataUrl }],
           );
@@ -719,12 +730,13 @@ export function Composer({
         continue;
       }
 
-      if (pendingDocs.length >= 4) {
-        setImageError("单条消息最多附带 4 份文档");
-        break;
-      }
       if (file.size > 10 * 1024 * 1024) {
+        if (tryPathFallback(file, "large")) continue;
         setImageError("单个文档不能超过 10 MB");
+        continue;
+      }
+      if (docSlots <= 0) {
+        setImageError("单条消息最多附带 4 份文档");
         continue;
       }
       setUploadingImage(true);
@@ -743,13 +755,28 @@ export function Composer({
           name: file.name || "document.txt",
           data_base64: dataBase64,
         });
+        docSlots--;
         const docId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         setPendingDocs((prev) => (prev.length >= 4 ? prev : [...prev, { id: docId, ...extracted }]));
       } catch (err) {
-        setImageError(err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isUnsupportedExtractError(msg) && tryPathFallback(file, "unsupported")) continue;
+        setImageError(msg);
       } finally {
         setUploadingImage(false);
       }
+    }
+    if (droppedPaths.length > 0) {
+      setText((prev) => appendDroppedFilePaths(prev, droppedPaths.map((p) => p.path)));
+      const hasLarge = droppedPaths.some((p) => p.reason === "large");
+      const hasUnsupported = droppedPaths.some((p) => p.reason === "unsupported");
+      const reasonText = hasLarge && hasUnsupported
+        ? "文件超过 10 MB 或暂不支持直接解析"
+        : hasLarge
+          ? "文件超过上限"
+          : "该格式暂不支持直接解析";
+      setAttachNotice(`已自动填入本地路径（${reasonText}，本机成员可直接读取）`);
+      requestAnimationFrame(() => textareaRef.current?.focus());
     }
   };
 
@@ -856,7 +883,7 @@ export function Composer({
 
   // Compute supported efforts & model selection capability strictly from actual target capabilities
   const relevantAgents = useMemo(() => {
-    if (isMain && !blindMode && mainMentionNames(text).size === 0 && effectivePinnedTargets.length > 0) {
+    if (isMain && !blindMode && !hasMentionInMain && effectivePinnedTargets.length > 0) {
       return agents.filter((a) => effectivePinnedTargets.includes(a.agent_id));
     }
     return resolveComposerTargets({
@@ -868,7 +895,7 @@ export function Composer({
       agents,
       workMode,
     });
-  }, [isMain, blindMode, blindTargets, soloAgent, text, agents, workMode, effectivePinnedTargets]);
+  }, [isMain, blindMode, blindTargets, soloAgent, text, agents, workMode, effectivePinnedTargets, hasMentionInMain]);
 
   const editLocksRead = Boolean(editingItem && editingItem.payload.access_mode !== "write");
   const writeDisabled = blindMode || editLocksRead || isWriteDisabledForTargets(relevantAgents, workRootPath);
@@ -903,30 +930,6 @@ export function Composer({
     }
     return findBlockedMainTargets(text, agents, workRootPath, healthMap, workMode);
   }, [isMain, blindMode, editingItem, text, agents, workRootPath, healthMap, workMode]);
-  const hasMentionInMain = useMemo(
-    () => isMain && !blindMode && mainMentionNames(text).size > 0,
-    [isMain, blindMode, text],
-  );
-
-  const insertMention = (token: string) => {
-    const el = textareaRef.current;
-    const start = el ? (el.selectionStart ?? text.length) : text.length;
-    const end = el ? (el.selectionEnd ?? start) : text.length;
-    const before = text.slice(0, start);
-    const after = text.slice(end);
-    const prefix = before && !/\s$/.test(before) ? " " : "";
-    const suffix = after ? (/^\s/.test(after) ? "" : " ") : " ";
-    const inserted = prefix + token + suffix;
-    const nextText = before + inserted + after;
-    const nextCaret = before.length + inserted.length;
-    setText(nextText);
-    setCursor(nextCaret);
-    requestAnimationFrame(() => {
-      if (!textareaRef.current) return;
-      textareaRef.current.focus();
-      textareaRef.current.setSelectionRange(nextCaret, nextCaret);
-    });
-  };
 
   const toggleBlindTarget = (id: AgentId) => {
     setBlindTargets((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -944,8 +947,8 @@ export function Composer({
     setDismissed(false);
   };
   const nextCaret = useRef<number | null>(null);
-  const token = !dismissed && !inputDisabled && !isReadOnlyMain && workRootPath
-    ? text.slice(0, cursor).match(/(?:^|\s)@([^\s@]*)$/)?.[1] : undefined;
+  const token = !dismissed && !inputDisabled && !isReadOnlyMain && (workRootPath || (isMain && !blindMode))
+    ? text.slice(0, cursor).match(/(?<![\w@])@([^\s@]*)$/)?.[1] : undefined;
   useEffect(() => {
     setFileList(null);
     if (!workId || !workRootPath) return;
@@ -958,8 +961,11 @@ export function Composer({
   const suggestions = useMemo(() => {
     if (token === undefined) return [];
     const query = token.toLowerCase();
-    const options = agents.filter(a => (a.agent_id + " " + a.label).toLowerCase().includes(query))
-      .map(a => ({ value: a.agent_id, file: false }));
+    const exact = memberNames.get(query);
+    const options = agents.filter(a => [a.agent_id, a.label, ...(a.mention_aliases ?? [])]
+      .some(name => name.toLowerCase().includes(query)))
+      .sort((a,b) => Number(b.agent_id === exact) - Number(a.agent_id === exact))
+      .map(a => ({ value: a.agent_id, label: a.label, file: false }));
     if (fileList && fileList.root === workRootPath && fileList.work === workId) {
       for (const path of fileList.paths) {
         const lower = path.toLowerCase();
@@ -969,21 +975,22 @@ export function Composer({
           if (pos < 0) break;
           pos++;
         }
-        if (pos >= 0) options.push({ value: path, file: true });
+        if (pos >= 0) options.push({ value: path, label: "", file: true });
         if (options.length >= 40) break;
       }
     }
     return options;
-  }, [agents, token, fileList, workRootPath, workId]);
+  }, [agents, memberNames, token, fileList, workRootPath, workId]);
   const activeSuggestion = Math.min(suggestionIndex, suggestions.length - 1);
+  const suggestionTitle = workRootPath ? t.pathSuggestions : t.memberSuggestions;
   const insertSuggestion = (item: (typeof suggestions)[number]) => {
     if (token === undefined) return;
     const start = cursor - token.length - 1;
     // Inline code keeps literal paths (including @ and spaces) out of agent routing.
     const fence = item.file ? "`".repeat(1 + Math.max(0, ...(item.value.match(/`+/g) ?? []).map(s => s.length))) : "";
     const value = fence + "@" + item.value + fence;
-    const tail = text.slice(cursor).replace(/^\S*/, "");
-    const inserted = text.slice(0, start) + value + (/^\s/.test(tail) ? "" : " ");
+    const tail = text.slice(cursor).replace(item.file ? /^\S*/ : /^[a-zA-Z0-9_-]*/, "");
+    const inserted = text.slice(0, start) + value + (/^[\s，。！？、：；,.:;!?）)]/.test(tail) ? "" : " ");
     nextCaret.current = inserted.length;
     setText(inserted + tail);
     setDismissed(true);
@@ -996,6 +1003,8 @@ export function Composer({
       nextCaret.current = null;
     }
   }, [text]);
+  const [side,setSide]=useState<{seed:string}|null>(null);
+  const [sideMini,setSideMini]=useState(false);
   const allSlashCommands = useMemo(() => {
     const commands: Array<{
       cmd: string;
@@ -1011,6 +1020,19 @@ export function Composer({
       seen.add(key);
       commands.push(item);
     };
+    if (workId) for (const cmd of ["/side","/btw"]) add({
+      cmd,desc:en?"Ask separately without interrupting":"独立旁聊，不影响主任务",badge:"内置",kind:"template",
+      run:arg=>{
+        if (side || editingItem || blindMode || pendingImages.length || pendingDocs.length || pendingQuote) {
+          setSlashNotice({kind:"info",message:en?"Close the other side chat and use plain text outside blind or edit mode.":"请先关闭已有旁聊，退出盲答或编辑，并移除附件与引用。"});
+          return;
+        }
+        setSideMini(false);
+        setSide({seed:arg??""});
+        setText("");
+        setSlashNotice(null);
+      },
+    });
     const isSoloCli = Boolean(soloAgent && soloAgent.driver !== "openai-api");
     if (onToggleBoard) add({ cmd: "/board", desc: t.slashCmdBoard, badge: "内置", kind: "action", run: onToggleBoard });
     if (onOpenLedger) add({ cmd: "/ledger", desc: t.slashCmdLedger, badge: "内置", kind: "action", run: onOpenLedger });
@@ -1134,6 +1156,7 @@ export function Composer({
     }
     return commands;
   }, [
+    workId, en, side, editingItem, blindMode, pendingImages.length, pendingDocs.length, pendingQuote,
     soloAgent, onOpenUsage, onOpenTerminal, onExportMarkdown, onFocusSearch,
     onToggleBoard, onOpenLedger, workRootPath, onOpenSnapshots, isMain,
     usableAgents.length, onChangeWorkMode, onFork, onCompact, onOpenSettings, onOpenGuide, t,
@@ -1168,6 +1191,19 @@ export function Composer({
     );
   }
 
+  const steeringBusy = useRef(false);
+  const lastAttempt = useRef<{ run: string; content: string; id: string } | null>(null);
+  const imgLinks = pendingImages.map((img) => `![${img.name.replace(/[\[\]\r\n]/g, "")}](myai-attachment://${img.id})`).join("\n");
+  const steerContent = [text.trim(),imgLinks].filter(Boolean).join("\n\n");
+  const steerCandidate = hasActiveRuns && onSteer && onQueueMessage && !editingItem && !blindMode &&
+    intent === "normal" && !pendingDocs.length && !pendingQuote &&
+    !pendingSupplementIds.length && steerContent.length <= 32000
+    ? steeringTarget(roomRuns, isMain, text, effectivePinnedTargets, relevantAgents) : undefined;
+  const steer = !pendingImages.length || steerCandidate?.steer_images ? steerCandidate : undefined;
+  const chooseSteerTarget = isMain && !blindMode && !editingItem && !hasMentionInMain &&
+    effectivePinnedTargets.length === 0 && roomRuns.some(r => r.status === "running" && r.steerable) &&
+    roomRuns.filter(r => r.status === "running" || r.status === "starting").length > 1;
+  const steerLabel = agents.find(a => a.agent_id === steer?.agent_id)?.label ?? steer?.agent_id;
   const canSubmit =
     !sending &&
     !uploadingImage &&
@@ -1176,11 +1212,10 @@ export function Composer({
     !soloUnavailable &&
     !soloBlocked &&
     blockedMainTargets.length === 0 &&
-    (!blindMode || (blindTargets.length >= 2 && (unenforcedSelected.length === 0 || allowUnenforcedRead)));
+    (!blindMode || (blindTargets.length >= 2 && (unenforcedSelected.length === 0 || (!deepCheck && allowUnenforcedRead))));
 
   const buildPayload = (): { payload: SendMessagePayload; preview: string } | null => {
     const trimmed = text.trim();
-    const imgLinks = pendingImages.map((img) => `![${img.name.replace(/[\[\]]/g, "")}](myai-attachment://${img.id})`).join("\n");
     const docBlocks = pendingDocs
       .map((doc) => {
         const maxTicks = Math.max(2, ...(doc.text.match(/`+/g) ?? []).map((s) => s.length));
@@ -1214,6 +1249,7 @@ export function Composer({
           ...common,
           mode: "blind",
           targets: blindTargets,
+          ...(deepCheck && {deep_check:true}),
           access_mode: "read",
           ...(allowUnenforcedRead ? { allow_unenforced_read: true } : {}),
         },
@@ -1249,9 +1285,14 @@ export function Composer({
     return null;
   };
 
-  const handleSubmit = async (forceLiteralSlash = false) => {
+  const handleSubmit = async (forceLiteralSlash = false, queueInstead = false) => {
     if (!canSubmit || reorderingRef.current) return;
     const trimmed = text.trim();
+    const sideCommand=/^(\/(?:side|btw))(?:\s+([\s\S]*))?$/i.exec(trimmed);
+    if (workId && sideCommand && !forceLiteralSlash) {
+      allSlashCommands.find(item=>item.cmd===sideCommand[1]!.toLowerCase())!.run(sideCommand[2]);
+      return;
+    }
     if (!forceLiteralSlash && !editingItem && pendingImages.length === 0 && pendingDocs.length === 0) {
       const slashMatch = /^(\/[a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
       if (slashMatch) {
@@ -1306,9 +1347,31 @@ export function Composer({
       setPendingImages([]);
       setPendingDocs([]);
       setImageError(null);
+      setAttachNotice(null);
+      return;
+    }
+    if (steeringBusy.current) return;
+    if (steer && onSteer && !queueInstead) {
+      steeringBusy.current = true;
+      try {
+        if (lastAttempt.current?.run !== steer.id || lastAttempt.current.content !== steerContent) {
+          lastAttempt.current = { run: steer.id, content: steerContent,
+            id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}` };
+        }
+        const images=pendingImages.map(image=>image.id);
+        const sent=images.length ? await onSteer(steer.id,steerContent,lastAttempt.current.id,images)
+          : await onSteer(steer.id,steerContent,lastAttempt.current.id);
+        if (sent) {
+          lastAttempt.current = null;
+          if (images.length) setPendingImages(current=>current.filter(image=>!images.includes(image.id)));
+          setText(current => current === text ? "" : current);
+        }
+      } finally { steeringBusy.current = false; }
       return;
     }
     if (hasActiveRuns && onQueueMessage && !blindMode) {
+      if (steer && built.payload.mode === "main" && !hasMentionInMain && !built.payload.targets)
+        built.payload.targets = [steer.agent_id];
       onQueueMessage({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         preview: built.preview,
@@ -1325,9 +1388,11 @@ export function Composer({
         setPendingSupplementIds([]);
       }
       setImageError(null);
+      setAttachNotice(null);
       return;
     }
     const res = await onSend(built.payload);
+    if(built.payload.mode==="blind")setDeepCheck(false);
     const ok = typeof res === "boolean" ? res : res.ok;
     if (ok) {
       setText("");
@@ -1338,6 +1403,7 @@ export function Composer({
         setPendingSupplementIds([]);
       }
       setImageError(null);
+      setAttachNotice(null);
     }
   };
 
@@ -1351,7 +1417,7 @@ export function Composer({
       : t.composerSoloPlaceholder;
 
   return (
-    <div className="shrink-0 bg-[var(--bg-canvas)] px-6 pt-2 pb-2">
+    <div className="chat-composer shrink-0 bg-[var(--bg-canvas)] px-6 pt-2 pb-2">
       <div className="mx-auto max-w-[var(--chat-width)]">
         {soloBlocked && (
           <div className="mb-2.5 flex items-center gap-2 rounded-xl border border-[var(--status-err-border)] bg-[var(--status-err-bg)] px-3 py-2 text-[12px] text-[var(--status-err)]">
@@ -1478,7 +1544,7 @@ export function Composer({
           className={`relative rounded-2xl border transition ${
             dragOver
               ? "border-dashed border-[var(--accent-primary)] bg-[var(--accent-soft)]/30 ring-2 ring-[var(--accent-primary)]/25"
-              : "border-[var(--border-hairline)] bg-[var(--bg-card)] shadow-[0_4px_20px_rgba(0,0,0,0.05)] focus-within:border-[var(--border-strong)] focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.08)]"
+              : "border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[0_3px_14px_#14263c09] focus-within:border-[var(--accent-primary)]"
           }`}
         >
           {dragOver && (
@@ -1491,14 +1557,14 @@ export function Composer({
           )}
           {/* Slash Command & Path Suggestions Palette */}
           {suggestions.length > 0 && (
-            <div role="listbox" aria-label={t.pathSuggestions} className="furrow-card absolute inset-x-3 bottom-full z-30 mb-2 overflow-hidden rounded-xl bg-[var(--bg-card)]">
-              <div className="bg-[var(--ink-header)] px-3 py-1.5 font-mono text-[12px] text-white">{t.pathSuggestions} · {t.slashKeys}</div>
+            <div role="listbox" aria-label={suggestionTitle} className="furrow-card absolute inset-x-3 bottom-full z-30 mb-2 overflow-hidden rounded-xl bg-[var(--bg-card)]">
+              <div className="bg-[var(--ink-header)] px-3 py-1.5 font-mono text-[12px] text-white">{suggestionTitle} · {t.slashKeys}</div>
               <div className="max-h-56 overflow-auto">
                 {suggestions.map((item, i) => <button type="button" role="option" key={String(item.file) + item.value}
                   aria-selected={i === activeSuggestion} ref={el => { if (el && i === activeSuggestion) el.scrollIntoView({block:"nearest"}); }}
                   onMouseDown={e => { if (e.button === 0) e.preventDefault(); }} onClick={() => insertSuggestion(item)}
                   className="block w-full truncate px-3 py-1.5 text-left font-mono text-[12px] aria-selected:bg-[var(--accent-soft)]">
-                  @{item.value}
+                  @{item.value}{item.label && item.label.toLowerCase() !== item.value && <span className="ml-2 text-[var(--text-muted)]">{item.label}</span>}
                 </button>)}
               </div>
             </div>
@@ -1552,7 +1618,7 @@ export function Composer({
             </div>
           )}
           {isMain && (
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)]/70 px-3.5 py-2">
+            <div className="recipients flex flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)]/70 px-3.5 py-2">
               {agents.length >= 2 && (
                 <button
                   type="button"
@@ -1719,7 +1785,7 @@ export function Composer({
                   {canReorder && (
                     <span
                       title={t.replyOrderHint}
-                      className="select-none text-[11.5px] font-medium text-[var(--text-muted)]"
+                      className="order-caption select-none text-[11.5px] font-medium text-[var(--text-muted)]"
                     >
                       {t.replyOrderLabel}:
                     </span>
@@ -1733,6 +1799,7 @@ export function Composer({
                         key={agent.agent_id}
                         type="button"
                         data-reorder-agent={agent.agent_id}
+                        aria-pressed={effectivePinnedTargets.includes(agent.agent_id)}
                         draggable={canReorder && !reordering}
                         disabled={blocked}
                         title={blocked ? t.filesUnreachableBlock : canReorder ? t.replyOrderHint : undefined}
@@ -1799,7 +1866,7 @@ export function Composer({
                                 : "border-[var(--border-hairline)]/80 bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                         }`}
                       >
-                        {canReorder && <GripVertical className="h-3 w-3 shrink-0 opacity-50" aria-hidden="true" />}
+                        {canReorder && <GripVertical className="reorder-grip h-3 w-3 shrink-0 opacity-50" aria-hidden="true" />}
                         {canReorder ? (
                           <span
                             style={{ backgroundColor: colors.avatarBg }}
@@ -1841,6 +1908,14 @@ export function Composer({
 
               {blindMode && (
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <label className="flex items-center gap-1 text-[13px] cursor-pointer">
+                    <input type="checkbox" checked={deepCheck} onChange={e=>{setDeepCheck(e.target.checked);setAllowUnenforcedRead(false);}}/>
+                    {en?"Deep verification · this turn":"深度验证 · 仅本次"}
+                  </label>
+                  {deepCheck && <span className="text-xs text-[var(--text-secondary)]">
+                    {en?"Strict read-only · up to 2 rounds. Confirm round 2 at publication.":"仅强只读 · 最多两轮，公开时另选是否交叉验证。按选择顺序分工，取消再选可调整。"}
+                    {blindTargets.map((id,i)=>" "+id+" · "+(en?["Sources","Retest","Counterexample"]:["查原文","实测与反例","找反例"])[i%3]).join(" / ")}
+                  </span>}
                   {agents.map((agent) => {
                     const blocked = isAgentBlockedByFiles(agent.agent_id, workRootPath, healthMap);
                     const selected = blindTargets.includes(agent.agent_id);
@@ -1872,18 +1947,18 @@ export function Composer({
               <div className="flex items-center gap-1.5">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 <span>
-                  {t.blindUnenforcedWarning}
+                  {deepCheck?(en?"Remove members without enforced read-only access: ":"深度验证须取消选择无法强制只读的成员："):t.blindUnenforcedWarning}
                   {unenforcedSelected.map((a) => a.label).join(" / ")}
                 </span>
               </div>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-primary)]">
+              {!deepCheck && <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-primary)]">
                 <input
                   type="checkbox"
                   checked={allowUnenforcedRead}
                   onChange={(e) => setAllowUnenforcedRead(e.target.checked)}
                 />
                 <span>{t.blindAllowUnenforced}</span>
-              </label>
+              </label>}
             </div>
           )}
 
@@ -1917,7 +1992,7 @@ export function Composer({
           )}
 
           {/* Pending Image & Document Attachments Preview */}
-          {(pendingImages.length > 0 || pendingDocs.length > 0 || imageError || uploadingImage || capturingScreenshot) && (
+          {(pendingImages.length > 0 || pendingDocs.length > 0 || imageError || attachNotice || uploadingImage || capturingScreenshot) && (
             <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-hairline)]/60 px-3.5 py-2">
               {pendingImages.map((img) => (
                 <div key={img.id} className="group relative overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-sidebar)]">
@@ -2013,6 +2088,9 @@ export function Composer({
               {imageError && (
                 <span className="text-[11.5px] text-[var(--status-err)]">{imageError}</span>
               )}
+              {attachNotice && (
+                <span className="text-[11.5px] text-[var(--text-muted)]">{attachNotice}</span>
+              )}
             </div>
           )}
 
@@ -2069,7 +2147,7 @@ export function Composer({
               <div
                 ref={backdropRef}
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-[var(--text-primary)]"
+                className="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-4 pt-3.5 pb-2 text-[length:calc(var(--ui-font-size)+1px)] leading-relaxed text-[var(--text-primary)]"
               >
                 {(() => {
                   const nodes: ReactNode[] = [];
@@ -2112,17 +2190,21 @@ export function Composer({
               }
             }}
             onPaste={(e) => {
-              const items = Array.from(e.clipboardData?.items ?? []);
-              const images = items
-                .filter((item) => item.kind === "file" && ALLOWED_IMAGE_MIMES.has(item.type))
-                .map((item) => item.getAsFile())
-                .filter((f): f is File => f !== null);
-              if (images.length > 0 && workId) {
+              // Capture files while the paste event is live. Explorer can supply
+              // the same files in both lists, with no MIME type for some docs.
+              const data = e.clipboardData;
+              const pastedText = data?.getData("text/plain") ?? "";
+              const files = data?.files?.length
+                ? Array.from(data.files)
+                : Array.from(data?.items ?? [])
+                    .filter(item => item.kind === "file")
+                    .map(item => item.getAsFile())
+                    .filter((file): file is File => file !== null);
+              if (files.length && workId && !shouldPreferPastedText(pastedText, files)) {
                 e.preventDefault();
-                void attachFiles(images);
+                void attachFiles(files);
                 return;
               }
-              const pastedText = e.clipboardData?.getData("text/plain") ?? "";
               if (
                 pastedText &&
                 (pastedText.length >= 600 || pastedText.split(/\r?\n/).length >= 12) &&
@@ -2224,23 +2306,37 @@ export function Composer({
                   return;
                 }
               }
+              if (steer && e.key === "Enter" && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+                e.preventDefault();
+                void handleSubmit(false, true);
+                return;
+              }
               if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.metaKey && e.ctrlKey === (sendShortcut === "ctrl_enter")) {
                 e.preventDefault();
                 void handleSubmit();
               }
             }}
             placeholder={placeholder}
-            className={`relative z-10 w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed outline-none placeholder:text-[var(--text-muted)] disabled:cursor-not-allowed disabled:opacity-50 ${
+            className={`relative z-10 w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[length:calc(var(--ui-font-size)+1px)] leading-relaxed outline-none placeholder:text-[var(--text-muted)] disabled:cursor-not-allowed disabled:opacity-50 ${
               hasMentionHighlights
-                ? "text-transparent caret-[var(--text-primary)] selection:bg-[var(--accent-soft)] selection:text-[var(--text-primary)]"
+                ? "text-transparent caret-[var(--text-primary)]"
                 : "text-[var(--text-primary)]"
             }`}
           />
           </div>
 
+          {workId && side && <SideChat workId={workId} room={room} agents={agents}
+            preferred={steer?.agent_id ?? (effectivePinnedTargets.length===1 ? effectivePinnedTargets[0] : undefined)}
+            initial={side.seed} mini={sideMini} setMini={setSideMini} close={()=>setSide(null)}/>}
           {/* Bottom Turn Settings Bar */}
           <div className="flex items-end justify-between gap-2 px-3.5 pb-3">
             <div className="min-w-0 flex-1 flex flex-wrap items-center gap-1.5">
+              {workId && !blindMode && <button type="button" className="side-open"
+                title={en?"Side chat · /side or /btw":"旁聊 · /side 或 /btw，不打断主任务"}
+                aria-expanded={!!side && !sideMini}
+                onClick={()=>{if (!side) setSide({seed:""}); setSideMini(!!side && !sideMini);}}>
+                <MessagesSquare size={14}/>{en?"Side chat":"旁聊"}
+              </button>}
               {workId && (
                 <>
                   <button
@@ -2356,7 +2452,7 @@ export function Composer({
               <span className="mx-0.5 h-3.5 w-px bg-[var(--border-hairline)]" aria-hidden="true" />
 
               {/* Human Intent Pills with clear tooltips */}
-              <div className="flex items-center gap-0.5">
+              <div className="intent-buttons flex items-center gap-0.5">
                 {INTENTS.map((item) => (
                   <button
                     key={item.key}
@@ -2377,6 +2473,10 @@ export function Composer({
                   </button>
                 ))}
               </div>
+              <select className="intent-compact" aria-label={en ? "Message intent" : "消息意图"} value={intent}
+                onChange={e=>setIntent(e.target.value as HumanIntent)} title={activeIntentHint ?? t.intentNormalHint}>
+                {INTENTS.map(item=><option key={item.key} value={item.key}>{item.label}</option>)}
+              </select>
 
               {blindMode ? (
                 <span
@@ -2407,9 +2507,10 @@ export function Composer({
                       includeCrossRoomNotes ? "bg-[var(--accent-primary)]" : "bg-[var(--text-muted)]/50"
                     }`}
                   />
-                  <span>
+                  <span className="context-caption">
                     {includeCrossRoomNotes ? "本轮 · 圆桌会话 + 各自单间笔记" : "本轮 · 仅圆桌会话"}
                   </span>
+                  <span className="context-short" aria-hidden>{includeCrossRoomNotes ? (en ? "Room + notes" : "圆桌 + 单间笔记") : (en ? "Room only" : "仅圆桌")}</span>
                 </button>
               ) : (
                 <div className="inline-flex flex-wrap items-center gap-1.5">
@@ -2479,7 +2580,14 @@ export function Composer({
                 </div>
               )}
 
-              {isMain && !blindMode && (text.trim().length > 0 || effectivePinnedTargets.length > 0) && (
+              {steer && <span className="truncate text-[12px] text-[var(--text-secondary)]" title={t.steerHint}>
+                {t.steerTo} <strong>{steerLabel}</strong> · {steer.access_mode === "read" ? t.steerRead : t.steerWrite}
+              </span>}
+              {chooseSteerTarget && <span className="text-[12px] text-[var(--text-secondary)]">{t.steerChoose}</span>}
+              {!chooseSteerTarget && !steer && !editingItem && !blindMode && roomRuns.some(r => r.status === "running") && (
+                <span className="text-[12px] text-[var(--text-secondary)]">{pendingDocs.length ? t.steerDocuments : t.steerQueueOnly}</span>
+              )}
+              {!chooseSteerTarget && !steer && isMain && !blindMode && (text.trim().length > 0 || effectivePinnedTargets.length > 0) && (
                 hasMentionInMain ? (
                   relevantAgents.length > 0 ? (
                     <span className="text-[12px] text-[var(--text-secondary)]">
@@ -2532,14 +2640,21 @@ export function Composer({
                   {t.blindCountSuffix}
                 </span>
               )}
+              {steer && <button type="button" disabled={!canSubmit} title={t.queueSendBtn + " (Alt+Enter)"}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] disabled:opacity-50"
+                onClick={() => void handleSubmit(false, true)}>
+                <Clock className="h-3.5 w-3.5" />{t.queueSendBtn}
+              </button>}
               <button
                 type="button"
                 title={sendShortcut === "enter" ? t.sendEnter : t.sendCtrlEnter}
                 disabled={!canSubmit}
                 onClick={() => void handleSubmit()}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-4 py-1.5 text-[12.5px] font-semibold text-[var(--on-primary)] transition hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-35"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[var(--accent-primary)] px-4 py-1.5 text-[12.5px] font-semibold text-[var(--on-primary)] transition hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-35"
               >
-                {hasActiveRuns && onQueueMessage && !blindMode ? (
+                {steer ? (
+                  <><Zap className="h-3.5 w-3.5" /><span>{sending ? t.sending : t.steerNow}</span></>
+                ) : hasActiveRuns && onQueueMessage && !blindMode ? (
                   <>
                     <Clock className="h-3.5 w-3.5" />
                     <span>{t.queueSendBtn}</span>
@@ -2596,10 +2711,11 @@ export function Composer({
               const all = mainMsgsForPicker ?? [];
               const sentSet = new Set(sentMainIds);
               const queuedSet = new Set(queuedSupplementIds);
-              const list =
+              const baseList =
                 supplementModalMode === "sent"
                   ? all.filter((m) => sentSet.has(m.id) || queuedSet.has(m.id))
                   : all;
+              const list = [...baseList].reverse();
               const pickedSet = new Set(pendingSupplementIds);
               const selectedChars = all
                 .filter((m) => pickedSet.has(m.id))

@@ -364,7 +364,7 @@ it("prevents duplicate workflow submission while stage 1 is in flight and ignore
   expect(host.textContent).not.toContain("新模板");
 });
 
-it("U34: renders grouped blind-group box, merge-back node, and clickable fork origin in WorkbenchDrawer tree", async () => {
+it("U34: renders grouped blind-group box, merge-back node, and clickable fork origin in WorkbenchDrawer timeline", async () => {
   const jumpWork = vi.fn();
   const jumpEvidence = vi.fn();
   const selectRoom = vi.fn();
@@ -445,7 +445,7 @@ it("U34: renders grouped blind-group box, merge-back node, and clickable fork or
     root.render(
       <I18nProvider lang="zh-CN">
         <WorkbenchDrawer
-          activeTab="tree"
+          activeTab="timeline"
           onChangeTab={() => {}}
           work={forkedWork}
           works={[sourceWork, forkedWork]}

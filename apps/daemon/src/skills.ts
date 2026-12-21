@@ -1,3 +1,4 @@
+import { codexHome } from "./codex-home.ts";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -93,6 +94,7 @@ export class Skills {
     const home = homedir();
     const roots = extraRoots ?? [
       { label: "~/.agents/skills", dir: join(home, ".agents", "skills") },
+      { label: "MyAI Codex", dir: join(codexHome(), "skills") },
       { label: "~/.codex/skills", dir: join(home, ".codex", "skills") },
       { label: "~/.claude/skills", dir: join(home, ".claude", "skills") },
       { label: "~/.gemini/skills", dir: join(home, ".gemini", "skills") },

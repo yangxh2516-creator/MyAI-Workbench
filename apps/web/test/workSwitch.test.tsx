@@ -71,7 +71,7 @@ beforeEach(() => {
     },
   ]);
   vi.spyOn(api, "listBlindGroups").mockResolvedValue([]);
-  vi.spyOn(api, "listRuns").mockResolvedValue([]);
+  vi.spyOn(api, "listRuns").mockResolvedValue(runsPage([]));
   vi.spyOn(api, "usageSummary").mockResolvedValue({ global: [], work: null });
   vi.spyOn(api, "getPersona").mockResolvedValue({ enabled: false, persona: "", chattiness: "balanced" });
   vi.spyOn(api, "listMemories").mockResolvedValue([]);
@@ -83,6 +83,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+
+const runsPage = (runs: Run[], total = runs.length, has_more = false) => ({ runs, total, has_more });
 
 async function clickText(selector: string, text: string) {
   const element = Array.from(host.querySelectorAll<HTMLElement>(selector))
@@ -129,6 +131,33 @@ it.each(["rigor", "members"] as const)("does not replace B's banner on A's late 
   await act(async () => patch.reject(new Error("A 修改失败")));
   expect(host.textContent).toContain("B 修改失败");
   expect(host.textContent).not.toContain("A 修改失败");
+});
+
+it("switches the main window from the island only with a current picker token", async()=>{
+  const publish=vi.fn();
+  let notify:Parameters<NonNullable<typeof window.myaiIsland>["onNotice"]>[0]=()=>{};
+  window.myaiIsland={publish,onNotice:fn=>{notify=fn;return ()=>{};}};
+  try {
+    vi.mocked(api.getSettings).mockResolvedValue(GlobalSettingsSchema.parse({desktopIsland:{mode:"live",motion:false,eco:true}}));
+    vi.spyOn(api,"taskPlan").mockImplementation(async work_id=>({work_id,revision:0,version:0,goal:"",steps:[],history:[],evidence:[]}));
+    await act(async()=>root.render(<App/>));
+    const [,status]=vi.mocked(connectSocket).mock.calls.at(-1)!;
+    await act(async()=>status(true));
+    const state=()=>publish.mock.calls.at(-1)![0];
+    expect(state().picker).toBeUndefined();
+    await act(async()=>notify("works"));
+    expect(state().picker.map((p:{title:string})=>p.title)).toEqual(["工作 A","工作 B"]);
+    const old=state().picker[1].token;
+    expect(state().picker[1]).not.toHaveProperty("id");
+    await act(async()=>notify("cancelWorks"));
+    await act(async()=>notify({pick:old}));
+    expect(host.querySelector("h1")?.textContent).toBe(workA.title);
+    await act(async()=>notify("works"));
+    await act(async()=>notify({pick:state().picker[1].token}));
+    expect(host.querySelector("h1")?.textContent).toBe(workB.title);
+    expect(state().workNumber).toBe(2);
+    expect(state().picker).toBeUndefined();
+  }finally{delete window.myaiIsland;}
 });
 
 it("hides A's usage while B loads and after B fails, keeping global usage", async () => {
@@ -239,9 +268,54 @@ it("binds, edits and clears the work directory, preserving the draft after a fai
   expect(host.querySelector("header")?.textContent).toContain(zhCN.pureDiscussion);
 });
 
+it("replaces live step indicators with a recap without claiming unfinished steps succeeded", async () => {
+  const body = "[STEP doing] 核对\n[STEP done] 核对\n[STEP doing] 修改\n[STEP doing] 验证\n完成本轮回复";
+  const base = { work_id:"A",room:"main",sender_id:"codex",sender_kind:"agent",created_at:1 } as Message;
+  vi.mocked(api.listMessages).mockResolvedValue([
+    {...base,id:1,sender_kind:"system",sender_id:"system",content_md:"Codex · 权限被拒绝：当前运行权限不允许执行请求的操作。",
+      run_audit:{actual_model_id:null,prompt_sha256:null,input_msg_range:null,legacy_success_output:true}},
+    {...base,id:2,content_md:body},
+    {...base,id:3,content_md:"[STEP todo] 后续检查\n留待下一轮"},
+    {...base,id:4,content_md:"[STEP done] 提交\n提交完成"},
+  ]);
+  await act(async () => root.render(<App />));
+  expect(host.textContent).toContain("旧版权限提示");
+  expect(host.textContent).toContain("触发提示的命令已成功退出");
+  expect(host.textContent).toContain("无需授权或重试");
+  expect(host.textContent).toContain("步骤回顾 · 3 项");
+  expect(host.textContent).not.toContain("步骤进度 1/3");
+  expect(host.textContent).toContain("1 项待办");
+  expect(host.textContent).toContain("步骤已完成 · 1");
+  await clickText("#message-2 button span", "步骤回顾 · 3 项");
+  const card = host.querySelector("#message-2")!;
+  expect(card.textContent).toContain("修改");
+  expect(card.textContent).not.toContain("◐");
+  expect(card.textContent?.match(/✓/g)).toHaveLength(1);
+});
+
+it("keeps a live permission hint scoped to its run, then clears it and ignores late notices", async () => {
+  let receive!: (ev:unknown) => void;
+  vi.mocked(connectSocket).mockImplementation(cb => { receive = cb as typeof receive; return () => {}; });
+  const run = {id:"active",work_id:"A",agent_id:"codex",room:"main",status:"running",started_at:1} as Run;
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([run]));
+  await act(async () => root.render(<App />));
+  const notice = { type:"run_notice",work_id:"A",room:"main",run_id:"active",kind:"permission_denied",text:"本轮仍在运行，暂时无需操作。" };
+  await act(async () => {
+    receive(notice);
+    receive({...notice,run_id:"other"});
+    receive({type:"run_status",work_id:"A",room:"main",run_id:"other",status:"completed"});
+  });
+  expect(host.textContent?.match(/暂时无需操作/g)).toHaveLength(1);
+  await act(async () => {
+    receive({type:"run_status",work_id:"A",room:"main",run_id:"active",status:"completed"});
+    receive(notice);
+  });
+  expect(host.textContent).not.toContain("暂时无需操作");
+});
+
 it("only stops the latest active run in the current room with an empty draft", async () => {
   const run = {id:"older",work_id:"A",agent_id:"codex",room:"main",status:"running",started_at:1} as Run;
-  vi.mocked(api.listRuns).mockResolvedValue([run,{...run,id:"latest",started_at:2},{...run,id:"solo",room:"codex",started_at:3}]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([run,{...run,id:"latest",started_at:2},{...run,id:"solo",room:"codex",started_at:3}]));
   const stop = vi.spyOn(api,"stopRun").mockResolvedValue(run);
   await act(async () => root.render(<App />));
   const composer = host.querySelector("textarea[data-composer]") as HTMLTextAreaElement;
@@ -336,7 +410,7 @@ it("waits for stage 1 run returned by HTTP before advancing workflow stages and 
   expect(host.textContent).toContain("[3/3 验收] @codex");
 
   // Stage 1 fails -> remaining workflow stages must stay paused and NOT auto-fire!
-  vi.mocked(api.listRuns).mockResolvedValue([{ ...runningStage1, status: "failed", ended_at: 20 }]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([{ ...runningStage1, status: "failed", ended_at: 20 }]));
   const [receive] = vi.mocked(connectSocket).mock.calls.at(-1)!;
   await act(async () => {
     receive({ type: "run_status", work_id: "A", room: "main", run_id: "wf-run-1", status: "failed" });
@@ -396,7 +470,7 @@ it("handles early WS failure before HTTP return, offline failure on reconnect, s
 
   await openAndLaunch("先失败后回包");
   // Emit WS failed BEFORE stage1Http resolves!
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("wf-early", "failed")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("wf-early", "failed")]));
   await act(async () => {
     receive({ type: "run_status", work_id: "A", room: "main", run_id: "wf-early", status: "failed" });
   });
@@ -417,7 +491,7 @@ it("handles early WS failure before HTTP return, offline failure on reconnect, s
   sendSpy.mockResolvedValueOnce({ messages: [makeMsg(2, "s1-off")], runs: [makeRun("wf-offline", "running")] });
   await openAndLaunch("断线失败");
   await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(2));
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("wf-offline", "failed")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("wf-offline", "failed")]));
   await act(async () => {
     setWsStatus(false);
     setWsStatus(true);
@@ -426,7 +500,7 @@ it("handles early WS failure before HTTP return, offline failure on reconnect, s
   await act(async () => host.querySelector<HTMLButtonElement>(`button[title="${zhCN.queueRemove}"]`)!.click());
 
   // Case 3, 4 & P1-6: Stale listRuns + unrelated failure + Edit queued Stage 2 preserving targets=["codex"] & read access
-  const staleList = deferred<Run[]>();
+  const staleList = deferred<{ runs: Run[]; total: number; has_more: boolean }>();
   vi.mocked(api.listRuns).mockReturnValueOnce(staleList.promise);
   // Trigger a background listRuns before launching workflow so staleList started at an older seq
   await act(async () => {
@@ -440,11 +514,11 @@ it("handles early WS failure before HTTP return, offline failure on reconnect, s
   await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(3));
 
   // Stale earlier listRuns resolves with [] -> MUST NOT wipe wf-good-1 or trigger Stage 2 early!
-  await act(async () => staleList.resolve([]));
+  await act(async () => staleList.resolve(runsPage([])));
   expect(sendSpy).toHaveBeenCalledTimes(3);
 
   // Unrelated run fails in main -> MUST NOT pause our workflow!
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("wf-good-1", "running"), makeRun("unrelated-old", "failed")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("wf-good-1", "running"), makeRun("unrelated-old", "failed")]));
   await act(async () => {
     receive({ type: "run_status", work_id: "A", room: "main", run_id: "unrelated-old", status: "failed" });
   });
@@ -467,7 +541,7 @@ it("handles early WS failure before HTTP return, offline failure on reconnect, s
   expect(sendSpy).toHaveBeenCalledTimes(3);
 
   // Complete wf-good-1 -> edited Stage 2 dispatches automatically with targets: ["codex"] and access_mode: "read"!
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("wf-good-1", "completed")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("wf-good-1", "completed")]));
   await act(async () => {
     receive({ type: "run_status", work_id: "A", room: "main", run_id: "wf-good-1", status: "completed" });
   });
@@ -532,14 +606,14 @@ it("waits for runs load before draining queued messages on work switch and prese
     error_text: null, usage_json: "{}", started_at: 1, ended_at: null,
   };
   let runsCallsA = 0;
-  const deferredRunsA = deferred<Run[]>();
+  const deferredRunsA = deferred<{ runs: Run[]; total: number; has_more: boolean }>();
   vi.mocked(api.listRuns).mockImplementation(async (workId) => {
     if (workId === "A") {
       runsCallsA += 1;
-      if (runsCallsA === 1) return [activeRunA];
+      if (runsCallsA === 1) return runsPage([activeRunA]);
       return deferredRunsA.promise;
     }
-    return [];
+    return runsPage([]);
   });
   const sendSpy = vi.spyOn(api, "sendMessage")
     .mockRejectedValueOnce(new Error("网络暂时中断"))
@@ -573,7 +647,7 @@ it("waits for runs load before draining queued messages on work switch and prese
   expect(sendSpy).not.toHaveBeenCalled();
 
   // Resolve listRuns("A") as idle -> auto-drain attempts send, which fails -> item MUST remain in queue!
-  await act(async () => deferredRunsA.resolve([]));
+  await act(async () => deferredRunsA.resolve(runsPage([])));
   expect(sendSpy).toHaveBeenCalledTimes(1);
   expect(host.textContent).toContain("@codex queued task");
 
@@ -652,7 +726,7 @@ it("blocks Send Now on unmet workflow prerequisites, locks in-flight queue edits
     .mockResolvedValueOnce({ messages: [makeMsg(1, "A1")], runs: [makeRun("run-A1", "codex", "running")] })
     .mockResolvedValueOnce({ messages: [makeMsg(2, "B1")], runs: [makeRun("run-B1", "codex", "running")] })
     .mockResolvedValueOnce({ messages: [makeMsg(3, "B2")], runs: [makeRun("run-B2", "claude", "completed")] });
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("run-A1", "codex", "running")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("run-A1", "codex", "running")]));
   await launchIndex(0, "任务A");
   await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
 
@@ -671,7 +745,7 @@ it("blocks Send Now on unmet workflow prerequisites, locks in-flight queue edits
   expect(sendSpy).toHaveBeenCalledTimes(1);
 
   // Fail A1 -> A2 & A3 pause (Send Now on A2 STILL disabled!), while independent B1 automatically dispatches!
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("run-A1", "codex", "failed")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("run-A1", "codex", "failed")]));
   await act(async () => {
     receive({ type: "run_status", work_id: "A", room: "main", run_id: "run-A1", status: "failed" });
   });
@@ -688,7 +762,7 @@ it("blocks Send Now on unmet workflow prerequisites, locks in-flight queue edits
   expect(sendSpy).toHaveBeenCalledTimes(2);
 
   // Complete B1 -> B2 automatically dispatches even though A2/A3 are still paused ahead of it!
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("run-A1", "codex", "failed"), makeRun("run-B1", "codex", "completed")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("run-A1", "codex", "failed"), makeRun("run-B1", "codex", "completed")]));
   await act(async () => {
     receive({ type: "run_status", work_id: "A", room: "main", run_id: "run-B1", status: "completed" });
   });
@@ -708,7 +782,7 @@ it("blocks Send Now on unmet workflow prerequisites, locks in-flight queue edits
   sendSpy
     .mockResolvedValueOnce({ messages: [makeMsg(10, "C1")], runs: [makeRun("run-C1", "codex", "running")] })
     .mockReturnValueOnce(c3Http.promise);
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("run-C1", "codex", "running")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("run-C1", "codex", "running")]));
   await launchIndex(0, "任务C");
   await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(4));
 
@@ -725,7 +799,7 @@ it("blocks Send Now on unmet workflow prerequisites, locks in-flight queue edits
   await act(async () => {
     host.querySelector<HTMLButtonElement>(`button[title="${zhCN.queueEdit}"]`)!.click();
   });
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("run-C1", "codex", "running")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("run-C1", "codex", "running")]));
   await act(async () => {
     host.querySelector<HTMLButtonElement>('button[data-room-tab="codex"]')!.click();
   });
@@ -734,7 +808,7 @@ it("blocks Send Now on unmet workflow prerequisites, locks in-flight queue edits
   });
 
   // Complete C1 -> C3 auto-dispatches (c3Http stays in flight)
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("run-C1", "codex", "completed")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("run-C1", "codex", "completed")]));
   await act(async () => {
     receive({ type: "run_status", work_id: "A", room: "main", run_id: "run-C1", status: "completed" });
   });
@@ -801,12 +875,12 @@ it("blocks Send Now while returning work listRuns is pending, unblocks independe
     .mockRejectedValueOnce(new Error("临时网络错误"))
     .mockResolvedValueOnce({ messages: [makeMsg(2, "R2")], runs: [makeRun("run-R2", "claude", "running")] })
     .mockResolvedValueOnce({ messages: [makeMsg(3, "R3")], runs: [makeRun("run-R3", "codex", "completed")] });
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("run-R1", "codex", "running")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("run-R1", "codex", "running")]));
   await launchFlow("重试测试");
   await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
 
   // Complete R1 -> R2 auto-sends and fails transiently -> R2 & R3 paused
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("run-R1", "codex", "completed")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("run-R1", "codex", "completed")]));
   await act(async () => {
     receive({ type: "run_status", work_id: "A", room: "main", run_id: "run-R1", status: "completed" });
   });
@@ -819,7 +893,7 @@ it("blocks Send Now while returning work listRuns is pending, unblocks independe
   await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(3));
 
   // Complete R2 -> R3 auto-dispatches WITHOUT needing another manual click!
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("run-R1", "codex", "completed"), makeRun("run-R2", "claude", "completed")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("run-R1", "codex", "completed"), makeRun("run-R2", "claude", "completed")]));
   await act(async () => {
     receive({ type: "run_status", work_id: "A", room: "main", run_id: "run-R2", status: "completed" });
   });
@@ -827,14 +901,14 @@ it("blocks Send Now while returning work listRuns is pending, unblocks independe
   expect(sendSpy).toHaveBeenLastCalledWith("A", expect.objectContaining({ content_md: expect.stringContaining("R3 重试测试") }));
 
   // P1-3: Work A has active run, queued workflow stage 1; switch A -> B -> A while listRuns(A) is pending -> Send Now MUST be disabled!
-  const pendingRunsA = deferred<Run[]>();
+  const pendingRunsA = deferred<{ runs: Run[]; total: number; has_more: boolean }>();
   sendSpy.mockResolvedValueOnce({ messages: [makeMsg(4, "busy")], runs: [makeRun("run-busy", "codex", "running")] });
-  vi.mocked(api.listRuns).mockResolvedValue([makeRun("run-busy", "codex", "running")]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([makeRun("run-busy", "codex", "running")]));
   await launchFlow("占线");
   await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(5));
   await launchFlow("切回工作门禁");
   // Switch to B
-  vi.mocked(api.listRuns).mockResolvedValueOnce([]);
+  vi.mocked(api.listRuns).mockResolvedValueOnce(runsPage([]));
   await clickText("aside span", workB.title);
   // Switch back to A with pending listRuns(A)
   vi.mocked(api.listRuns).mockReturnValueOnce(pendingRunsA.promise);
@@ -844,7 +918,7 @@ it("blocks Send Now while returning work listRuns is pending, unblocks independe
   expect(playButtonsPending.every((b) => b.disabled)).toBe(true);
   await act(async () => { playButtonsPending[0]!.click(); });
   expect(sendSpy).toHaveBeenCalledTimes(5);
-  await act(async () => { pendingRunsA.resolve([makeRun("run-busy", "codex", "running")]); });
+  await act(async () => { pendingRunsA.resolve(runsPage([makeRun("run-busy", "codex", "running")])); });
 });
 
 it("U35 P2-2 & P2-3: loads published blind group status in main and keeps main merge nodes after switching to solo room", async () => {
@@ -887,7 +961,7 @@ it("U35 P2-2 & P2-3: loads published blind group status in main and keeps main m
     ended_at: 1500,
   };
   vi.mocked(api.listMessages).mockImplementation(async (_work, room) => (room === "main" ? [handoffMsg] : []));
-  vi.mocked(api.listRuns).mockResolvedValue([blindRun]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([blindRun]));
   vi.mocked(api.listBlindGroups).mockResolvedValue([
     {
       id: "bg-pub",
@@ -898,13 +972,13 @@ it("U35 P2-2 & P2-3: loads published blind group status in main and keeps main m
 
   await act(async () => root.render(<App />));
   // Open right drawer if collapsed and switch to Task Tree directly from main room
-  if (!host.querySelector('[data-drawer-tab="tree"]')) {
+  if (!host.querySelector('[data-drawer-tab="timeline"]')) {
     const openBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
       b.textContent?.includes(zhCN.blackboard),
     );
     if (openBtn) await act(async () => openBtn.click());
   }
-  const treeTab = host.querySelector<HTMLButtonElement>('[data-drawer-tab="tree"]')!;
+  const treeTab = host.querySelector<HTMLButtonElement>('[data-drawer-tab="timeline"]')!;
   await act(async () => treeTab.click());
 
   // P2-3: Published blind group MUST display "已公开至圆桌" (not "待公开") right from main
@@ -959,7 +1033,7 @@ it("U36 P2: loads main merge nodes if switched to solo before main history resol
     if (mainCalls === 2) return [merge77];
     return [merge77, merge88];
   });
-  vi.mocked(api.listRuns).mockResolvedValue([
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([
     {
       id: "run-s1",
       work_id: "A",
@@ -982,20 +1056,20 @@ it("U36 P2: loads main merge nodes if switched to solo before main history resol
       started_at: 1000,
       ended_at: 1500,
     },
-  ]);
+  ]));
 
   await act(async () => root.render(<App />));
   const [, status] = vi.mocked(connectSocket).mock.calls.at(-1)!;
   await act(async () => status(true));
 
-  // Open task tree & switch to solo room BEFORE initial main history resolves!
-  if (!host.querySelector('[data-drawer-tab="tree"]')) {
+  // Open timeline & switch to solo room BEFORE initial main history resolves!
+  if (!host.querySelector('[data-drawer-tab="timeline"]')) {
     const openBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
       b.textContent?.includes(zhCN.blackboard),
     );
     if (openBtn) await act(async () => openBtn.click());
   }
-  await act(async () => host.querySelector<HTMLButtonElement>('[data-drawer-tab="tree"]')!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-drawer-tab="timeline"]')!.click());
   const codexSoloTab = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
     (b) => b.textContent?.includes("codex") && b.textContent?.includes(zhCN.soloSuffix),
   )!;
@@ -1014,17 +1088,7 @@ it("U36 P2: loads main merge nodes if switched to solo before main history resol
 });
 
 it("isolates serial/parallel dispatchMode per work and shows unread badge on inactive works in sidebar", async () => {
-  const store = new Map<string, string>();
-  const origStorage = Object.getOwnPropertyDescriptor(window, "localStorage");
-  Object.defineProperty(window, "localStorage", {
-    configurable: true,
-    value: {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => { store.set(k, v); },
-      removeItem: (k: string) => { store.delete(k); },
-      clear: () => { store.clear(); },
-    },
-  });
+  const restoreStorage = mockStorage();
   try {
     await act(async () => root.render(<App />));
 
@@ -1096,10 +1160,7 @@ it("isolates serial/parallel dispatchMode per work and shows unread badge on ina
     )!;
     await act(async () => sendBtn.click());
     expect(sendSpy).toHaveBeenCalledWith("A", expect.objectContaining({ mode: "main", targets: ["codex", "claude"] }));
-  } finally {
-    if (origStorage) Object.defineProperty(window, "localStorage", origStorage);
-    else Reflect.deleteProperty(window, "localStorage");
-  }
+  } finally { restoreStorage(); }
 });
 
 it("reconciles human queue relay hold after clearing queue during offline disconnect and reconnecting", async () => {
@@ -1125,7 +1186,7 @@ it("reconciles human queue relay hold after clearing queue during offline discon
     started_at: 1,
     ended_at: null,
   };
-  vi.mocked(api.listRuns).mockResolvedValue([runningRun]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([runningRun]));
   const queueSpy = vi.spyOn(api, "setHumanQueue").mockResolvedValueOnce(null);
 
   await act(async () => root.render(<App />));
@@ -1183,7 +1244,7 @@ it("serializes human queue sync and sends final true when re-queued while cancel
     started_at: 1,
     ended_at: null,
   };
-  vi.mocked(api.listRuns).mockResolvedValue([runningRun]);
+  vi.mocked(api.listRuns).mockResolvedValue(runsPage([runningRun]));
   const cancelInFlight = deferred<null>();
   const queueSpy = vi
     .spyOn(api, "setHumanQueue")
@@ -1329,6 +1390,26 @@ it("quotes a solo message into another solo room composer draft without auto-sen
   expect(sendSpy).not.toHaveBeenCalled();
 });
 
+it("shows all generated images on the agent reply and opens the selected image for saving", async () => {
+  const ids = [1,2,3].map(n => "123e4567-e89b-12d3-a456-42661417400" + n + ".png");
+  const content_md = ["已生成",...ids.map((id,i) => "![生成图片 " + (i+1) + "](myai-attachment://" + id + ")")].join("\n\n");
+  vi.mocked(api.listMessages).mockImplementation(async (work,room) => work === "A" && room === "main" ? [{
+    id: 502, work_id: work, room, sender_id:"codex", sender_kind:"agent", content_md,
+    intent:"normal", quoted_msg_id:null, run_id:null, mentions_json:"[]", choices_json:null,
+    chosen_choice_id:null, created_at:2000,
+  }] : []);
+  const get = vi.spyOn(api,"getAttachment").mockImplementation(async (_,id) => ({
+    id, mime:"image/png", data_url:"data:image/png;base64,"+btoa(id),
+  }));
+  await act(async () => root.render(<App />));
+  await vi.waitFor(() => expect(host.querySelectorAll('img[alt^="生成图片"]')).toHaveLength(3));
+  expect(host.textContent).not.toContain("myai-attachment://");
+  for (const id of ids) expect(get).toHaveBeenCalledWith("A",id);
+  await act(async () => host.querySelector<HTMLImageElement>('img[alt="生成图片 2"]')!.click());
+  expect(document.querySelector("[data-lightbox-save]")).toBeTruthy();
+  expect(document.querySelectorAll('img[alt="生成图片 2"]')).toHaveLength(2);
+});
+
 it("restores md/pdf document chips and uuid.png image thumbnails when retracting a message", async () => {
   const imgId = "123e4567-e89b-12d3-a456-426614174000.png";
   const retractedContent = [
@@ -1388,9 +1469,10 @@ it("restores md/pdf document chips and uuid.png image thumbnails when retracting
   expect(thumb?.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
 });
 
-it("allows dismissing non-running inbox items individually and in bulk while keeping running tasks visible", async () => {
+it("excludes active runs from the inbox and allows dismissing stopped results", async () => {
   vi.spyOn(api, "listInbox").mockResolvedValue({
     items: [
+      { id: "stop:1", kind: "stopped", work_id: workA.id, work_title: workA.title, room: "main", agent_id: "codex", title: "已停止", detail: "停止运行", created_at: 3500 },
       { id: "run:1", kind: "running", work_id: workA.id, work_title: workA.title, room: "main", agent_id: "codex", title: "执行中", detail: "正在分析", created_at: 3000 },
       { id: "fail:2", kind: "failed", work_id: workA.id, work_title: workA.title, room: "main", agent_id: "codex", title: "报错阻塞", detail: "超时失败", created_at: 2000 },
       { id: "prop:3", kind: "proposal", work_id: workB.id, work_title: workB.title, room: "main", agent_id: null, title: "待审批提案", detail: "新增红线 R9", created_at: 1000 },
@@ -1407,6 +1489,14 @@ it("allows dismissing non-running inbox items individually and in bulk while kee
   await act(async () => openBtn.click());
   const modal = host.querySelector("[data-inbox-modal]")!;
   expect(modal).not.toBeNull();
+  const scope=(label:string)=>[...modal.querySelectorAll("button")].find(b=>b.textContent===label)!;
+  await act(async()=>scope("当前工作").click());
+  expect(modal.textContent).not.toContain("正在分析");
+  expect(modal.textContent).toContain("停止运行");
+  expect(modal.textContent).toContain("报错阻塞");
+  expect(modal.textContent).not.toContain("新增红线 R9");
+  await act(async()=>scope("全部工作").click());
+  expect(modal.textContent).toContain("新增红线 R9");
   expect(modal.querySelector('[data-dismiss-inbox="run:1"]')).toBeNull();
   const dismissFail = modal.querySelector<HTMLButtonElement>('[data-dismiss-inbox="fail:2"]')!;
   expect(dismissFail).not.toBeNull();
@@ -1420,8 +1510,8 @@ it("allows dismissing non-running inbox items individually and in bulk while kee
   expect(dismissAll).not.toBeNull();
   await act(async () => dismissAll.click());
   expect(modal.textContent).not.toContain("新增红线 R9");
-  expect(modal.textContent).toContain("正在分析");
-  expect(openBtn.textContent).toContain("1");
+  expect(modal.textContent).not.toContain("停止运行");
+  expect(openBtn.textContent).not.toMatch(/\d/);
 });
 
 it("refreshes inbox immediately on run_status and auto-dismisses failed items when navigated to", async () => {
@@ -1439,21 +1529,21 @@ it("refreshes inbox immediately on run_status and auto-dismisses failed items wh
 
   await act(async () => root.render(<App />));
   await vi.waitFor(() => {
-    const btn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("待处理") && b.textContent?.includes("3"));
-    expect(btn).toBeTruthy();
-  });
-
-  // 1) When run completes, inbox refreshes immediately via WebSocket without waiting 15s
-  inboxItems = inboxItems.filter((item) => item.id !== "run:10");
-  await act(async () => {
-    onEvent?.({ type: "run_status", run_id: "10", work_id: workA.id, room: "main", agent_id: "codex", status: "completed" });
-  });
-  await vi.waitFor(() => {
     const btn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("待处理") && b.textContent?.includes("2"));
     expect(btn).toBeTruthy();
   });
 
-  // 2) Switching into workB:main auto-dismisses failed item fail:20, while keeping proposal prop:30
+  // 1) When run completes, inbox refreshes immediately via WebSocket without waiting 15s
+  inboxItems = inboxItems.map(item => item.id === "run:10" ? {...item,kind:"completed",id:"result:10",work_id:workB.id,title:"已完成"} : item);
+  await act(async () => {
+    onEvent?.({ type: "run_status", run_id: "10", work_id: workA.id, room: "main", agent_id: "codex", status: "completed" });
+  });
+  await vi.waitFor(() => {
+    const btn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("待处理") && b.textContent?.includes("3"));
+    expect(btn).toBeTruthy();
+  });
+
+  // 2) Switching into workB:main auto-dismisses both run results, while keeping proposal prop:30
   await clickText("aside span", workB.title);
   await vi.waitFor(() => {
     const btn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("待处理") && b.textContent?.includes("1"));
@@ -1576,4 +1666,186 @@ it("does not auto-dismiss new failures after an in-flight inbox request fails or
     const btn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("待处理") && b.textContent?.includes("1"));
     expect(btn).toBeTruthy();
   });
+});
+
+it.each(["work", "room"])("never remounts old history during a %s switch", async kind => {
+  const old: Message = {
+    id: 911, work_id: "A", room: "main", sender_kind: "agent", sender_id: "codex",
+    intent: "normal", content_md: "old history", mentions_json: "[]", choices_json: null,
+    chosen_choice_id: null, quoted_msg_id: null, run_id: null, created_at: 1,
+  };
+  vi.mocked(api.listMessages).mockImplementation(async (work, room) =>
+    work === "A" && room === "main" ? [old] : [{...old, id: 912, work_id: work, room, content_md: "next history"}]);
+  await act(async () => root.render(<App />));
+  expect(host.querySelector("#message-911")).toBeTruthy();
+  // Inspect intermediate commits, not just the DOM after the loading effect clears it.
+  const remounted: Element[] = [];
+  const observer = new MutationObserver(records => {
+    for (const record of records) for (const node of Array.from(record.addedNodes)) {
+      if (node instanceof Element && (node.id === "message-911" || node.querySelector("#message-911"))) {
+        remounted.push(node);
+      }
+    }
+  });
+  observer.observe(host, { childList: true, subtree: true });
+  try {
+    if (kind === "work") await clickText("aside span", workB.title);
+    else await act(async () => host.querySelector<HTMLButtonElement>('button[data-room-tab="claude"]')!.click());
+    expect(host.querySelector("#message-912")).toBeTruthy();
+    expect(remounted).toHaveLength(0);
+  } finally { observer.disconnect(); }
+});
+
+it("allows cancelling a cascade before deleting replies or restoring the draft", async () => {
+  const original: Message = {id: 61, work_id:"A", room:"main", sender_kind:"human", sender_id:"human",
+    intent:"normal",content_md:"interjection",mentions_json:"[]",choices_json:null,
+    chosen_choice_id:null,quoted_msg_id:null,run_id:null,created_at:1};
+  vi.mocked(api.listMessages).mockResolvedValue([original]);
+  const token = "a".repeat(64);
+  const retract = vi.spyOn(api,"retractMessage").mockResolvedValue({
+    content_md:original.content_md,deleted_count:0,preview:{token,additional:2,replies:1},
+  });
+  const confirm = vi.spyOn(window,"confirm").mockReturnValue(false);
+  await act(async () => root.render(<App />));
+  const button = host.querySelector<HTMLButtonElement>('#message-61 button[title^="撤回"]')!;
+  await act(async () => button.click());
+  expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/2 条消息.*1 条 AI 回复/));
+  expect(retract).toHaveBeenCalledTimes(1);
+  expect(host.querySelector("textarea")?.value).not.toBe("interjection");
+  confirm.mockReturnValue(true);
+  retract.mockResolvedValueOnce({content_md:"interjection",deleted_count:0,preview:{token,additional:2,replies:1}})
+    .mockResolvedValueOnce({content_md:"interjection",deleted_count:3});
+  await act(async () => button.click());
+  expect(retract).toHaveBeenLastCalledWith("A","main",61,token);
+  expect(host.querySelector("textarea")?.value).toBe("interjection");
+});
+
+function mockStorage() {
+  const store = new Map<string, string>();
+  const origStorage = Object.getOwnPropertyDescriptor(window, "localStorage");
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+      clear: () => { store.clear(); },
+    },
+  });
+  return () => {
+    if (origStorage) Object.defineProperty(window, "localStorage", origStorage);
+    else Reflect.deleteProperty(window, "localStorage");
+  };
+}
+
+it("keeps the drawer selection and collapse state per work across switches and reloads", async () => {
+  const restoreStorage = mockStorage();
+  try {
+    const selected = () => host.querySelector('[data-drawer-tab][aria-pressed="true"]')?.getAttribute("data-drawer-tab");
+    await act(async () => root.render(<App />));
+    expect(selected()).toBe("board");
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-drawer-tab="timeline"]')!.click());
+    await clickText("aside span", workB.title);
+    expect(selected()).toBe("board");
+    await act(async () => host.querySelector<HTMLButtonElement>(`[aria-label="${zhCN.collapseWorkbench}"]`)!.click());
+    await clickText("aside span", workA.title);
+    expect(selected()).toBe("timeline");
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(<App />));
+    await clickText("aside span", workA.title);
+    expect(selected()).toBe("timeline");
+    await clickText("aside span", workB.title);
+    expect(selected()).toBeUndefined();
+  } finally { restoreStorage(); }
+});
+
+it("ignores a corrupt drawer preference and keeps a chosen tab even without rules", async () => {
+  const restoreStorage = mockStorage();
+  try {
+    window.localStorage.setItem("myai:drawer:A", JSON.stringify({tab:"obsolete",open:true}));
+    window.localStorage.setItem("myai:drawer:B", JSON.stringify({tab:"files",open:true}));
+    vi.mocked(api.listBoard).mockResolvedValue([]);
+    await act(async () => root.render(<App />));
+    expect(host.querySelector("[data-drawer-tab]")).toBeNull();
+    await clickText("aside span", workB.title);
+    expect(host.querySelector('[data-drawer-tab="files"]')?.getAttribute("aria-pressed")).toBe("true");
+  } finally { restoreStorage(); }
+});
+
+it("opens the right work and suggestion from a live inbox event without accepting or editing it",async()=>{
+  const input={id:"plan:54",kind:"plan" as const,work_id:"B",work_title:workB.title,room:"codex",agent_id:"codex",title:"任务树更新建议",
+    detail:"申请 AI 完成 · 第 1 步 · r3",created_at:30,message_id:54,display_no:3,plan_change:{operation:"complete" as const,revision:3,step:1}};
+  const refresh=vi.spyOn(api,"listInbox").mockResolvedValue({items:[]});
+  const plans=vi.spyOn(api,"taskPlan").mockImplementation(async id=>({work_id:id,revision:3,version:1,goal:"交付",history:[],evidence:[],
+    proposals:[54,55].map(n=>({message_id:n,run_id:"result-"+n,agent_id:"codex",room:"codex",revision:3,at:30,status:"pending" as const,
+      proposal:{kind:"complete" as const,step:1,reason:id+"依据"+n}})),
+    steps:[{id:"s",title:id+"步骤",criteria:"核验",depends_on:[],verdict:"open",note:"",run_ids:[]}]}));
+  const resolve=vi.spyOn(api,"resolvePlanProposal");
+  const save=vi.spyOn(api,"updateTaskPlan");
+  await act(async()=>root.render(<App/>));
+  refresh.mockResolvedValue({items:[input]});
+  const [receive]=vi.mocked(connectSocket).mock.calls.at(-1)!;
+  await act(async()=>receive({type:"task_plan_changed",work_id:"B",revision:3}));
+  const open=[...host.querySelectorAll("button")].find(b=>b.textContent?.includes("待处理") && b.textContent.includes("1"));
+  expect(open).toBeTruthy();
+  await act(async()=>open!.click());
+  const modal=host.querySelector("[data-inbox-modal]")!;
+  expect(modal.querySelector("[data-dismiss-inbox]")).toBeNull();
+  const target=[...modal.querySelectorAll("button")].find(b=>b.textContent?.includes("申请 AI 完成 · 第 1 步"));
+  expect(target?.textContent).toContain("单间 #3");
+  expect(target?.textContent).not.toContain("#54");
+  await act(async()=>target!.click());
+  expect(plans).toHaveBeenCalledWith("B");
+  const dialog=document.querySelector(".plan-dialog");
+  expect(dialog?.textContent).toContain("B依据54");
+  expect(dialog?.textContent).toContain("同意并标记 AI 完成");
+  expect(dialog?.textContent).toContain("仍需等你核验");
+  expect(dialog?.textContent).not.toMatch(/A依据|B依据55/);
+  expect(resolve).not.toHaveBeenCalled();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("auto-dismisses completed results in the currently visible active room while keeping hidden-tab completions", async () => {
+  let onEvent: ((ev: unknown) => void) | null = null;
+  vi.mocked(connectSocket).mockImplementation((cb) => {
+    onEvent = cb as (ev: unknown) => void;
+    return () => {};
+  });
+  let inboxItems: Awaited<ReturnType<typeof api.listInbox>>["items"] = [];
+  vi.spyOn(api, "listInbox").mockImplementation(async () => ({ items: inboxItems }));
+
+  await act(async () => root.render(<App />));
+  await vi.waitFor(() => expect(host.querySelector("h1")?.textContent).toBe(workA.title));
+
+  inboxItems = [
+    { id: "result:r-visible", kind: "completed", work_id: workA.id, work_title: workA.title, room: "main", agent_id: "codex", title: "已完成", detail: "有新回复，点击查看", created_at: 4000 },
+  ];
+  await act(async () => {
+    onEvent?.({ type: "run_status", run_id: "r-visible", work_id: workA.id, room: "main", agent_id: "codex", status: "completed" });
+  });
+  await vi.waitFor(() => {
+    const btn = host.querySelector<HTMLButtonElement>("[data-open-inbox]");
+    expect(btn).toBeTruthy();
+    expect(btn?.textContent).not.toMatch(/\d/);
+  });
+
+  const origVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+  try {
+    inboxItems = [
+      ...inboxItems,
+      { id: "result:r-hidden", kind: "completed", work_id: workA.id, work_title: workA.title, room: "main", agent_id: "codex", title: "已完成", detail: "有新回复，点击查看", created_at: 5000 },
+    ];
+    await act(async () => {
+      onEvent?.({ type: "run_status", run_id: "r-hidden", work_id: workA.id, room: "main", agent_id: "codex", status: "completed" });
+    });
+    await vi.waitFor(() => {
+      const btn = host.querySelector<HTMLButtonElement>("[data-open-inbox]");
+      expect(btn?.textContent).toContain("1");
+    });
+  } finally {
+    if (origVisibility) Object.defineProperty(document, "visibilityState", origVisibility);
+    else delete (document as { visibilityState?: string }).visibilityState;
+  }
 });

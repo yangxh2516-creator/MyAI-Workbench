@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS messages (
   intent TEXT NOT NULL DEFAULT 'normal',         -- 'normal' | 'redline' | 'proposal' | 'red_team' | 'pushback' | 'decision' | 'quote'
   content_md TEXT NOT NULL,             -- 展示用文本（已做远端→Windows 路径回写）；原始输出保存在 run_events
   fact_hashes TEXT,
+  progress_json TEXT,                   -- 公开进度，独立于正式答复
   fork_delivery TEXT,                   -- 分叉时复制的交付摘要，与原工作运行独立
   mentions_json TEXT NOT NULL DEFAULT '[]',
   choices_json TEXT,                    -- 可选点选按钮 [{"id":"a","label":"..."}]
@@ -40,6 +41,25 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(work_id, room, id);
+CREATE INDEX IF NOT EXISTS idx_messages_run_reply ON messages(run_id,id) WHERE sender_kind='agent';
+
+-- Notes are curated by the user in one work and room. Withdrawing the
+-- source disables quotation without deleting a separately written note.
+CREATE TABLE IF NOT EXISTS project_notes (
+  note_id TEXT PRIMARY KEY,
+  work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+  room TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK(revision>0),
+  category TEXT NOT NULL,
+  content TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  source_msg_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  linked INTEGER NOT NULL CHECK(linked IN(0,1)),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_project_notes_room ON project_notes(work_id,room,updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_project_notes_source ON project_notes(source_msg_id);
 
 CREATE TABLE IF NOT EXISTS blackboard_items (
   short_no INTEGER NOT NULL,
@@ -69,6 +89,7 @@ CREATE TABLE IF NOT EXISTS work_agent_sessions (
   last_seen_msg_id INTEGER NOT NULL DEFAULT 0,   -- 该 Agent 在该房间成功扫描的最大消息 ID
   last_injected_board_version INTEGER NOT NULL DEFAULT 0,
   turns_since_full_board INTEGER NOT NULL DEFAULT 0, -- v2：距上次完整注入黑板的轮数（§4.4）
+  notes_digest TEXT,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (work_id, room, agent_id)
 );
@@ -112,25 +133,87 @@ CREATE TABLE IF NOT EXISTS runs (
   model_slug TEXT,
   effort_level TEXT,                    -- 'low' | 'medium' | 'high'
   envelope_snapshot TEXT NOT NULL,      -- 本次实际注入的置顶信封原文；L0 时存空字符串 ''
-  status TEXT NOT NULL,                 -- 'queued' | 'starting' | 'running' | 'completed' | 'stopped' | 'failed' | 'usage_limit'
+  status TEXT NOT NULL,                 -- 'queued' | 'starting' | 'running' | 'completed' | 'merged' | 'stopped' | 'failed' | 'usage_limit'
   error_text TEXT,
   usage_json TEXT NOT NULL DEFAULT '{}',
   started_at INTEGER NOT NULL,
   ended_at INTEGER
 );
 
+-- Keep only the latest room result, starting at upgrade. Never replay old runs into the inbox.
+CREATE TABLE IF NOT EXISTS inbox_room_results (
+  work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+  room TEXT NOT NULL,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  PRIMARY KEY(work_id,room)
+);
+CREATE INDEX IF NOT EXISTS idx_live_room ON runs(work_id,room) WHERE ended_at IS NULL;
+
+-- A check records the human's observation only. It never replays a run.
+CREATE TABLE IF NOT EXISTS run_recovery (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  phase TEXT NOT NULL CHECK (phase IN ('unknown','queued','starting','running')),
+  decision TEXT NOT NULL DEFAULT 'pending' CHECK (decision IN ('pending','has_result','no_result','checked')),
+  revision INTEGER NOT NULL DEFAULT 0,
+  checked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_restart_work ON runs(work_id) WHERE status='failed' AND error_text='daemon_restart';
+
+-- Locate the exact request in the original run, even for repeated targets.
+CREATE TABLE IF NOT EXISTS dispatch_cards (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 7)
+);
+
+-- Only validated dispatch edges. No text, prompts or paths are duplicated here.
+CREATE TABLE IF NOT EXISTS run_traces (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  root TEXT NOT NULL, relation TEXT NOT NULL, parent TEXT,
+  started INTEGER, manifest TEXT, related TEXT NOT NULL DEFAULT '[]'
+);
+
+-- The plan is local to this work. Only explicit human actions enter its
+-- journal. A version changes with the definition, a revision with each action.
+CREATE TABLE IF NOT EXISTS task_plan_events (
+  work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL,
+  request_id TEXT NOT NULL,
+  action_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(work_id,revision),
+  UNIQUE(work_id,request_id)
+);
+-- Separate from the event journal so changing disclosure never advances
+-- the plan, invalidates pending proposals or stops an active execution.
+CREATE TABLE IF NOT EXISTS plan_chat_checks (
+  work_id TEXT PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  mode TEXT NOT NULL CHECK(mode IN ('visible','ready','off')),
+  change_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS plan_proposals (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL,
+  proposal_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+  decided_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS plan_proposals_work ON plan_proposals(work_id,revision);
 CREATE TABLE IF NOT EXISTS run_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
   seq INTEGER NOT NULL,
-  event_kind TEXT NOT NULL,             -- 'raw' | 'turn_started' | 'warning' | 'message_break' | 'final_text' | 'text_delta' | 'tool_call' | 'tool_result' | 'permission_denied' | 'error' | 'usage_limit' | 'session_ref'
+  event_kind TEXT NOT NULL,             -- 'raw' | 'context_compaction' | 'turn_started' | 'warning' | 'message_break' | 'final_text' | 'text_delta' | 'tool_call' | 'tool_result' | 'permission_denied' | 'error' | 'usage_limit' | 'session_ref'
   payload_json TEXT NOT NULL,           -- 'raw' 保存未解析的原始行，便于排查与补录 fixture
   created_at INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_board_group ON blackboard_items(work_id, blind_group_id, status);
+CREATE INDEX IF NOT EXISTS idx_runs_reset ON runs(agent_id,started_at DESC) WHERE instr(usage_json,'"resetAt"')>0;
 CREATE INDEX IF NOT EXISTS idx_runs_group ON runs(work_id, blind_group_id, status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_run_events_seq ON run_events(run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_run_session_ref ON run_events(run_id, seq) WHERE event_kind='session_ref';
 
 CREATE TABLE IF NOT EXISTS agent_memories (
   id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, content TEXT NOT NULL CHECK(length(content) BETWEEN 1 AND 200),
@@ -161,3 +244,33 @@ CREATE TABLE IF NOT EXISTS delivery_reviews (
   retract_reason TEXT, retracted_by TEXT, retracted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_delivery_reviews_work ON delivery_reviews(work_id,updated_at DESC);
+
+-- Inputs appended after the prompt was frozen. Keep the original run id for
+-- audit even if a later retraction removes the run's reply.
+CREATE TABLE IF NOT EXISTS turn_supplements (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL UNIQUE,
+  run_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','accepted','unknown'))
+);
+CREATE INDEX IF NOT EXISTS supplements_by_run ON turn_supplements(run_id, message_id);
+
+CREATE TABLE IF NOT EXISTS plan_drafts (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  prompt TEXT NOT NULL,
+  result TEXT
+);
+CREATE TABLE IF NOT EXISTS legacy_draft_messages (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS decision_cards (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  card TEXT NOT NULL,
+  due INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_decision_due ON decision_cards(due) WHERE due IS NOT NULL;
+CREATE TABLE IF NOT EXISTS hidden_reminders (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+);

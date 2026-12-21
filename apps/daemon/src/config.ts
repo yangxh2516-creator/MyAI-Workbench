@@ -3,15 +3,15 @@ import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { EffortSchema } from "@myai/shared/capabilities";
-import { type ApiRequest, ApiBaseUrlSchema, LocalCommandSchema, AgentIdSchema, DriverKindSchema } from "@myai/shared/contracts";
+import { type ApiRequest, ModelSchema, ApiBaseUrlSchema, LocalCommandSchema, AgentIdSchema, DriverKindSchema } from "@myai/shared/contracts";
 
 const nonempty = z.string().trim().min(1);
 const windowsPath = nonempty.regex(/^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/, "请填写 Windows 绝对路径");
 const remotePath = nonempty.startsWith("/", "SSH command 或映射目录必须为以 / 开头的远端绝对路径");
 export const PathMappingSchema = z.strictObject({ win: windowsPath, remote: remotePath });
 const agentBase = z.strictObject({
-  idleTimeoutMs: z.int().positive().max(2147483647).optional(),
-  label: nonempty, allowWorkspaceFiles:z.boolean().optional(), allowClientPlugins:z.boolean().optional(), allowAutoParticipate: z.boolean().optional(), driver: DriverKindSchema, enabled: z.boolean().default(true), defaultModel: nonempty.optional(), models: z.array(z.strictObject({ id: nonempty, label: nonempty })).optional(), defaultEffort: EffortSchema.optional(),
+  idleTimeoutMs: z.int().nonnegative().max(2147483647).optional(),
+  label: nonempty, allowWorkspaceFiles:z.boolean().optional(), allowClientPlugins:z.boolean().optional(), allowAutoParticipate: z.boolean().optional(), driver: DriverKindSchema, enabled: z.boolean().default(true), defaultModel: nonempty.optional(), models: z.array(ModelSchema.extend({ id: nonempty })).optional(), defaultEffort: EffortSchema.optional(),
   pathMap: z.array(PathMappingSchema).optional(),
 });
 const api = agentBase.extend({

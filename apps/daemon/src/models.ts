@@ -1,11 +1,43 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
-import { homedir } from "node:os";
+import { codexEnv, codexHome } from "./codex-home.ts";
 import { join } from "node:path";
 import { z } from "zod";
 import { apiKeyEnvs, childEnv, exec, localCommand } from "./drivers/spawn.ts";
 import { keyOptional, type Config, type AgentConfig } from "./config.ts";
+
+import { EffortSchema } from "@myai/shared/capabilities";
+type Model = NonNullable<AgentConfig["models"]>[number];
+
+function effortMetadata(raw: unknown): Pick<Model, "efforts"> {
+  if (!Array.isArray(raw)) return {};
+  const advertised = new Set(raw.map(item => {
+    if (!item || typeof item !== "object") return item;
+    const entry = item as Record<string, unknown>;
+    return entry.reasoningEffort ?? entry.effort;
+  }));
+  return { efforts: [...advertised].filter((e): e is string => EffortSchema.safeParse(e).success) };
+}
+
+async function withCliEfforts(agent: AgentConfig, models: Model[], stripEnvNames: readonly string[]): Promise<Model[]> {
+  if (agent.transport.kind !== "local" || !agent.command) return models;
+  try {
+    const { file, args } = localCommand(agent.command, ["--help"]);
+    const { stdout, stderr } = await exec(file, args, {
+      timeout: 5000, windowsHide: true, env: childEnv(stripEnvNames),
+    });
+    // Claude wraps comma-separated choices. agy prints pipe-separated choices on stderr.
+    const match = /^[ \t]*--effort[ \t]+[^\r\n(]*(?:\r?\n[ \t]+)?\(([^()\r\n]+)\)/m.exec(stdout + "\n" + stderr);
+    const choices = match?.[1]?.split(/[,|]/).map(s => s.trim());
+    if (choices && choices.length > 1 && choices.every(c => EffortSchema.safeParse(c).success)) {
+      const efforts = [...new Set(choices)];
+      return models.map(m => ({...m, efforts}));
+    }
+  } catch { /* Older CLIs may omit choices. */ }
+  return models;
+}
 
 const MAX_CACHE_BYTES = 4 * 1024 * 1024;
 
@@ -14,6 +46,7 @@ const codexCacheSchema = z.object({
     slug: z.string().trim().min(1),
     display_name: z.string().trim().min(1).optional(),
     visibility: z.string().optional(),
+    supported_reasoning_levels: z.unknown().optional(),
   })),
 });
 
@@ -46,15 +79,92 @@ async function readBoundedFile(path: string, maxBytes = MAX_CACHE_BYTES): Promis
   }
 }
 
-async function readCodexModelsCache(codexHome = process.env.CODEX_HOME || join(homedir(), ".codex")) {
-  const raw = await readBoundedFile(join(codexHome, "models_cache.json"));
+async function queryCodexAppServerModels(agent: AgentConfig, stripEnvNames: readonly string[]): Promise<Model[] | null> {
+  if (agent.driver !== "codex" || agent.transport.kind !== "local" || !agent.command) return null;
+  const { file, args } = localCommand(agent.command, ["app-server", "--stdio"]);
+  return new Promise((resolve) => {
+    let settled = false;
+    let buf = "";
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(file, args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        env: codexEnv(childEnv(stripEnvNames)),
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+    const finish = (models: Model[] | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.stdin?.end(); } catch { /* ignore */ }
+      try { child.kill(); } catch { /* ignore */ }
+      resolve(models);
+    };
+    const timer = setTimeout(() => finish(null), 10_000);
+    timer.unref?.();
+    const send = (msg: Record<string, unknown>) => {
+      try { child.stdin?.write(JSON.stringify(msg) + "\n"); } catch { finish(null); }
+    };
+    child.stdin?.on("error", () => finish(null));
+    child.on("error", () => finish(null));
+    child.on("close", () => finish(null));
+    child.stdout?.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let msg: Record<string, unknown>;
+        try { msg = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+        if (msg.id === 1) {
+          if (msg.error) { finish(null); return; }
+          send({ jsonrpc: "2.0", id: 2, method: "model/list", params: {} });
+        } else if (msg.id === 2) {
+          const res = msg.result as Record<string, unknown> | undefined;
+          const rawList = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : null;
+          if (!rawList) { finish(null); return; }
+          const models = new Map<string, Model>();
+          for (const entry of rawList) {
+            if (!entry || typeof entry !== "object") continue;
+            const rec = entry as Record<string, unknown>;
+            if (rec.hidden === true) continue;
+            if (typeof rec.visibility === "string" && rec.visibility !== "list") continue;
+            const slug = typeof rec.slug === "string" && rec.slug.trim()
+              ? rec.slug.trim()
+              : typeof rec.id === "string" && rec.id.trim()
+                ? rec.id.trim()
+                : "";
+            if (!slug || models.has(slug)) continue;
+            const displayName =
+              typeof rec.displayName === "string" && rec.displayName.trim()
+                ? rec.displayName.trim()
+                : typeof rec.display_name === "string" && rec.display_name.trim()
+                  ? rec.display_name.trim()
+                  : slug;
+            models.set(slug, { id: slug, label: displayName, ...effortMetadata(rec.supportedReasoningEfforts ?? rec.supported_reasoning_levels) });
+          }
+          finish(models.size > 0 ? [...models.values()] : null);
+          return;
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "myai-sync", version: "0.1.0" }, capabilities: {} } });
+  });
+}
+
+async function readCodexModelsCache() {
+  const raw = await readBoundedFile(join(codexHome(), "models_cache.json"));
   if (raw === null) return null;
   try {
     const parsed = codexCacheSchema.parse(JSON.parse(raw));
-    const models = new Map<string, { id: string; label: string }>();
+    const models = new Map<string, Model>();
     for (const m of parsed.models) {
       if (m.visibility && m.visibility !== "list") continue;
-      if (!models.has(m.slug)) models.set(m.slug, { id: m.slug, label: m.display_name || m.slug });
+      if (!models.has(m.slug)) models.set(m.slug, { id: m.slug, label: m.display_name || m.slug, ...effortMetadata(m.supported_reasoning_levels) });
     }
     return [...models.values()];
   } catch {
@@ -72,7 +182,7 @@ async function queryGeminiCliModels(agent: AgentConfig, stripEnvNames: readonly 
   } catch {
     throw new Error("Gemini 模型同步失败，请检查命令与登录状态");
   }
-  const models = new Map<string, { id: string; label: string }>();
+  const models = new Map<string, Model>();
   for (const line of output.split(/\r?\n/)) {
     const fields = line.split("\t").map(field => field.trim());
     if (fields.length !== 2 || !fields[0] || !fields[1] || models.has(fields[0])) continue;
@@ -111,17 +221,23 @@ export function fallbackModels(id:string, agent:AgentConfig) {
   return agent.models ?? [...new Set([...(agent.defaultModel ? [agent.defaultModel] : []), ...defaults])].map(m => ({id:m,label:labelForPreset(m)}));
 }
 export class ModelCatalog {
-  private cache = new Map<string,{signature:string;expires:number;models:{id:string;label:string}[]}>();
-  async sync(id: string, config: Config, key: string | undefined, persist: (models: {id:string;label:string}[]) => void) {
+  private cache = new Map<string,{signature:string;expires:number;models:Model[]}>();
+  async sync(id: string, config: Config, key: string | undefined, persist: (models: Model[]) => void) {
     const agent = config.agents[id];
     if (agent.driver === "gemini" && agent.transport.kind === "local" && agent.command) {
-      const result = (await queryGeminiCliModels(agent, apiKeyEnvs(config)))!;
+      const strip = apiKeyEnvs(config);
+      const result = await withCliEfforts(agent, (await queryGeminiCliModels(agent, strip))!, strip);
       const signature = createHash("sha256").update(JSON.stringify(["gemini", agent.command])).digest("hex");
       this.cache.set(id, { signature, expires: Date.now() + 300000, models: result });
       persist(result);
       return result;
     }
     if (agent.driver === "codex" && agent.transport.kind === "local") {
+      const live = await queryCodexAppServerModels(agent, apiKeyEnvs(config));
+      if (live !== null) {
+        persist(live);
+        return live;
+      }
       const cached = await readCodexModelsCache();
       if (cached !== null) {
         persist(cached);
@@ -134,15 +250,30 @@ export class ModelCatalog {
       return models;
     }
     const configured = fallbackModels(id,agent);
-    return [...configured,...(presets[agent.driver] ?? []).filter(m => !configured.some(c => c.id === m)).map(m => ({id:m,label:labelForPreset(m)}))];
+    const merged: Model[] = [...configured,...(presets[agent.driver] ?? []).filter(m => !configured.some(c => c.id === m)).map(m => ({id:m,label:labelForPreset(m)}))];
+    if (agent.driver === "claude" && agent.transport.kind === "local") {
+      const result = await withCliEfforts(agent, merged, apiKeyEnvs(config));
+      if (result !== merged) persist(result);
+      return result;
+    }
+    return merged;
   }
 
   async list(id:string, agent:AgentConfig, key?:string, force = false, stripEnvNames: readonly string[] = []) {
-    if (!force && agent.models !== undefined) return agent.models;
-    if (agent.driver === "codex" && agent.transport.kind === "local") {
+    if (agent.driver === "codex" && agent.transport.kind === "local" &&
+        (force || !agent.models || agent.models.some(m => m.efforts === undefined))) {
+      const original = agent.models;
       const cached = await readCodexModelsCache();
-      if (cached !== null) return cached;
+      if (agent.models !== original) return agent.models ?? [];
+      if (cached !== null) {
+        if (force) return cached;
+        // Upgrade old saved lists in memory without changing user labels or membership.
+        const levels = new Map(cached.map(m => [m.id, m.efforts]));
+        agent.models = original?.map(m => m.efforts || !levels.has(m.id) ? m : { ...m, efforts: levels.get(m.id) }) ?? cached;
+        return agent.models;
+      }
     }
+    if (!force && agent.models !== undefined) return agent.models;
     if (agent.driver === "gemini" && agent.transport.kind === "local" && agent.command) {
       const signature = createHash("sha256").update(JSON.stringify(["gemini", agent.command])).digest("hex");
       const hit = this.cache.get(id);

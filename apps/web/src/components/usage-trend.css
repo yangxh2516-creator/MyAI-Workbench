@@ -1,0 +1,29 @@
+.use-trend {
+  --ut-fg:var(--text-primary);--ut-soft:var(--text-secondary);--ut-line:var(--border-hairline);--ut-accent:var(--accent-primary);
+  min-width:0;font-size:12px;color:var(--ut-soft);font-variant-numeric:tabular-nums;container-type:inline-size;
+}
+.phone-view .use-trend {--ut-fg:var(--fg);--ut-soft:var(--soft);--ut-line:var(--edge);--ut-accent:var(--m);margin:14px 0}
+.ut-metrics {display:flex;flex-wrap:wrap;gap:14px 26px;align-items:baseline}
+.ut-metrics>div {flex:1 1 auto}
+.ut-metrics strong {display:block;font-size:clamp(16px,4.7cqi,23px);line-height:1.35;letter-spacing:-.035em;font-weight:600;color:var(--ut-fg)}
+.ut-metrics>div:first-child strong {font-size:clamp(21px,5.6cqi,30px)}
+.ut-chart {position:relative;display:flex;height:125px;isolation:isolate;margin:14px 0 25px;
+  background:linear-gradient(to top,var(--ut-line) 1px,transparent 1px) 0 0/100% 33.333%}
+.use-trend .ut-chart>svg {position:absolute;inset:0;width:100%;height:100%;pointer-events:none;color:var(--ut-accent)}
+.use-trend .ut-chart button {position:relative;background:none;border:0;cursor:pointer;min-width:0;flex:1 1 0;padding:0}
+.ut-chart button>i {position:absolute;left:50%;transform:translate(-50%,-50%);width:5px;height:5px;border-radius:50%;background:var(--ut-accent)}
+.ut-chart button[aria-pressed=true] {background:linear-gradient(transparent,color-mix(in srgb,var(--ut-accent) 11%,transparent))}
+.ut-chart button[aria-pressed=true]>i {width:9px;height:9px;box-shadow:0 0 0 3px color-mix(in srgb,var(--ut-accent) 18%,transparent)}
+.ut-chart button>i[data-missing=true] {background:var(--ut-soft);border-radius:0;height:2px}
+.ut-chart button>span {position:absolute;top:100%;padding-top:4px;left:50%;transform:translateX(-50%);font-size:11px;color:var(--ut-soft);white-space:nowrap}
+.ut-chart button:first-of-type>span {left:0;transform:none}
+.ut-chart button:last-of-type>span {left:auto;right:0;transform:none}
+.ut-chart button:focus-visible {outline:2px solid var(--ut-accent);outline-offset:-1px}
+.ut-focus {display:flex;gap:4px 14px;flex-wrap:wrap;align-items:baseline;padding:6px 0}
+.ut-focus b {color:var(--ut-fg);font-size:13px;font-weight:600}
+.ut-note {font-size:12px;line-height:1.6;margin-top:4px}
+@container (max-width:390px){
+  .ut-metrics {gap:5px 14px}
+  .ut-metrics>div:first-child{flex-basis:100%}
+  .ut-chart{height:104px}
+}

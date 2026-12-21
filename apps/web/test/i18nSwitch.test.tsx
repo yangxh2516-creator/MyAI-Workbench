@@ -96,7 +96,7 @@ function setupMocks(initialLang: "zh-CN" | "en" = "zh-CN") {
   vi.spyOn(api, "listMessages").mockResolvedValue([]);
   vi.spyOn(api, "listBoard").mockResolvedValue([]);
   vi.spyOn(api, "listBlindGroups").mockResolvedValue([]);
-  vi.spyOn(api, "listRuns").mockResolvedValue([]);
+  vi.spyOn(api, "listRuns").mockResolvedValue({ runs: [], total: 0, has_more: false });
   return { updateSpy, initial: settings };
 }
 

@@ -80,7 +80,7 @@ try {
     filter: (p) => basename(p) !== "default_app.asar",
   });
   await mkdir(app, { recursive: true });
-  for (const name of ["LICENSE", "README.md"]) {
+  for (const name of ["LICENSE", "README.md", "SECURITY.md"]) {
     await cp(join(workspace, name), join(bundleDir, name === "LICENSE" ? "LICENSE-MyAI.txt" : name));
   }
   const { name, productName, version, type, main } = JSON.parse(await readFile(join(desktop, "package.json"), "utf8"));
